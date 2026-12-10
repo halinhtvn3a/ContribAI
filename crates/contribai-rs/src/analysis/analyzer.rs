@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::ast_intel::AstIntel;
 use super::compressor::ContextCompressor;
@@ -15,11 +15,12 @@ use super::repo_map;
 use super::skills;
 use super::triage::TriageEngine;
 use crate::core::config::AnalysisConfig;
-use crate::core::error::Result;
+use crate::core::error::{ContribError, Result};
 use crate::core::models::{
     AnalysisResult, ContributionType, Finding, Repository, Severity, Symbol,
 };
 use crate::core::prompt_sanitize::{hardened_system_prompt, sanitize_for_prompt, SanitizeResult};
+use crate::exec::archive::{extract_base_snapshot, ArchiveLimits};
 use crate::github::client::GitHubClient;
 use crate::llm::provider::LlmProvider;
 
@@ -28,6 +29,10 @@ const ANALYZABLE_EXTENSIONS: &[&str] = &[
     "py", "js", "ts", "jsx", "tsx", "java", "go", "rs", "rb", "php", "c", "cpp", "h", "hpp", "cs",
     "swift", "kt", "html", "css", "scss", "vue", "svelte",
 ];
+
+/// Analysis-scale extraction caps: thousands of files, contents-API-sized blobs.
+const ANALYSIS_MAX_FILES: usize = 20_000;
+const ANALYSIS_FILE_BYTES: usize = 1024 * 1024;
 
 /// Orchestrates multiple code analyzers using LLM + AST.
 pub struct CodeAnalyzer<'a> {
@@ -54,7 +59,7 @@ impl<'a> CodeAnalyzer<'a> {
     /// Run full analysis on a repository.
     ///
     /// Pipeline:
-    /// 1. Fetch file tree
+    /// 1. Download the repository tarball (one request) and extract text files
     /// 2. Select + prioritize files (PageRank)
     /// 3. Extract AST symbols (tree-sitter)
     /// 4. Run LLM analyzers in parallel
@@ -62,57 +67,29 @@ impl<'a> CodeAnalyzer<'a> {
     pub async fn analyze(&self, repo: &Repository) -> Result<AnalysisResult> {
         let start = Instant::now();
 
-        // 1. Fetch file tree
-        let file_tree = self
-            .github
-            .get_file_tree(&repo.owner, &repo.name, None)
-            .await?;
-        let file_paths: Vec<String> = file_tree.iter().map(|f| f.path.clone()).collect();
-        let analyzable = self.select_files(&file_paths);
+        // 1. One tarball request replaces the per-file contents fetches.
+        let contents = fetch_analysis_files(self.github, repo).await?;
+        let all_paths: Vec<String> = contents.keys().cloned().collect();
+        let analyzable = self.select_files(&all_paths);
 
         info!(
             repo = %repo.full_name,
-            total = file_paths.len(),
+            total = all_paths.len(),
             selected = analyzable.len(),
             "Files selected for analysis"
         );
 
-        // 2. Fetch file contents for selected files — PARALLEL with semaphore
-        let total_files = analyzable.len();
+        // 2. Keep only analyzable files for the AST/LLM stages.
+        let selected: HashSet<String> = analyzable.into_iter().collect();
+        let file_contents: HashMap<String, String> = contents
+            .into_iter()
+            .filter(|(path, _)| selected.contains(path))
+            .collect();
         info!(
             repo = %repo.full_name,
-            total = total_files,
-            concurrency = 10,
-            "📥 Fetching file contents in parallel"
+            files = file_contents.len(),
+            "📥 Repository tarball extracted for analysis"
         );
-
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(10));
-        let mut fetch_tasks = Vec::with_capacity(total_files);
-
-        for path in &analyzable {
-            let sem = semaphore.clone();
-            let owner = repo.owner.clone();
-            let name = repo.name.clone();
-            let path_clone = path.clone();
-            let github = &self.github;
-
-            fetch_tasks.push(async move {
-                let _permit = sem.acquire().await.unwrap();
-                match github
-                    .get_file_content(&owner, &name, &path_clone, None)
-                    .await
-                {
-                    Ok(content) => Some((path_clone, content)),
-                    Err(e) => {
-                        debug!(path = path_clone, error = %e, "Skipping file");
-                        None
-                    }
-                }
-            });
-        }
-
-        let results = futures::future::join_all(fetch_tasks).await;
-        let file_contents: HashMap<String, String> = results.into_iter().flatten().collect();
 
         // 3. AST analysis (tree-sitter) — NEW
         let mut all_symbols: Vec<Symbol> = Vec::new();
@@ -196,7 +173,7 @@ impl<'a> CodeAnalyzer<'a> {
             repo: repo.clone(),
             findings,
             analyzed_files: file_contents.len(),
-            skipped_files: file_paths.len() - file_contents.len(),
+            skipped_files: all_paths.len() - file_contents.len(),
             analysis_duration_sec: duration.as_secs_f64(),
         })
     }
@@ -456,9 +433,122 @@ fn is_transient_llm_error(e: &crate::core::error::ContribError) -> bool {
     }
 }
 
+/// Download the repository tarball at its default branch and return every
+/// UTF-8 text file, using analysis-scale extraction limits. A truncated or
+/// corrupt archive fails closed instead of yielding half a repository.
+async fn fetch_analysis_files(
+    github: &GitHubClient,
+    repo: &Repository,
+) -> Result<HashMap<String, String>> {
+    let archive = github
+        .get_tarball(&repo.owner, &repo.name, &repo.default_branch)
+        .await?;
+    let limits = ArchiveLimits {
+        max_files: ANALYSIS_MAX_FILES,
+        max_file_bytes: ANALYSIS_FILE_BYTES,
+        ..ArchiveLimits::default()
+    };
+    let snapshot = extract_base_snapshot(&archive, &limits)?;
+    if snapshot.truncated {
+        return Err(ContribError::Analysis(format!(
+            "repository archive for {} was truncated; analysis requires a complete tree",
+            repo.full_name
+        )));
+    }
+    let mut files = HashMap::new();
+    for (path, bytes) in snapshot.files {
+        if let Ok(text) = String::from_utf8(bytes) {
+            files.insert(path, text);
+        }
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_repo() -> Repository {
+        Repository {
+            owner: "o".into(),
+            name: "r".into(),
+            full_name: "o/r".into(),
+            description: None,
+            language: None,
+            languages: Default::default(),
+            stars: 0,
+            forks: 0,
+            open_issues: 0,
+            default_branch: "main".into(),
+            topics: vec![],
+            html_url: String::new(),
+            clone_url: String::new(),
+            has_contributing: false,
+            has_license: true,
+            last_push_at: None,
+            created_at: None,
+        }
+    }
+
+    fn analysis_tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut tar = tar::Builder::new(Vec::new());
+        for (p, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            tar.append_data(&mut header, format!("o-r-main/{p}"), &data[..])
+                .unwrap();
+        }
+        let raw = tar.into_inner().unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_analysis_files_returns_text_files() {
+        let server = MockServer::start().await;
+        let archive = analysis_tarball(&[
+            ("src/a.py", b"print('hi')"),
+            ("logo.png", b"\x89PNG"),
+            ("notes.txt", b"plain"),
+        ]);
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/tarball/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+            .mount(&server)
+            .await;
+        let github = GitHubClient::new("token", 0)
+            .unwrap()
+            .with_base_url(&server.uri());
+        let files = fetch_analysis_files(&github, &test_repo()).await.unwrap();
+        assert_eq!(
+            files.get("src/a.py").map(String::as_str),
+            Some("print('hi')")
+        );
+        assert_eq!(files.get("notes.txt").map(String::as_str), Some("plain"));
+        assert!(!files.contains_key("logo.png"));
+    }
+
+    #[tokio::test]
+    async fn fetch_analysis_files_fails_on_corrupt_archive() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/tarball/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"not gzip".to_vec()))
+            .mount(&server)
+            .await;
+        let github = GitHubClient::new("token", 0)
+            .unwrap()
+            .with_base_url(&server.uri());
+        assert!(fetch_analysis_files(&github, &test_repo()).await.is_err());
+    }
 
     #[test]
     fn test_select_files() {
