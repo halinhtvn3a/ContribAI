@@ -127,12 +127,6 @@ impl<'a> RepoDiscovery<'a> {
         let mut filtered: Vec<Repository> = Vec::new();
 
         for mut repo in repos {
-            // Skip if no open issues
-            if repo.open_issues == 0 {
-                debug!(repo = %repo.full_name, "Skipping: no open issues");
-                continue;
-            }
-
             // Check for contributing guide if required
             if criteria.require_contributing_guide {
                 match self
@@ -231,6 +225,23 @@ mod tests {
             last_push_at: None,
             created_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn test_filter_keeps_repos_without_open_issues() {
+        let config = DiscoveryConfig::default();
+        let client = GitHubClient::new("test-token", 100).unwrap();
+        let discovery = RepoDiscovery::new(&client, &config);
+        let criteria = DiscoveryCriteria::default();
+        let repos = vec![make_repo("quiet", 500, 0, true)];
+
+        let kept = discovery
+            .filter_contributable(repos, &criteria)
+            .await
+            .unwrap();
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "quiet");
     }
 
     #[test]

@@ -889,7 +889,7 @@ impl<'a> ContribPipeline<'a> {
                 languages: hunt_langs.iter().take(2).cloned().collect(),
                 stars_min: stars.0,
                 stars_max: stars.1,
-                min_last_activity_days: 7,
+                min_last_activity_days: 100,
                 max_results: 10,
                 sort: Some(sort.to_string()),
                 page: Some(page),
