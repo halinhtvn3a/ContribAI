@@ -74,7 +74,7 @@ run:
   max_repair_iterations: 2    # bounded repair attempts before blocking
   command_timeout_secs: 120   # per-command bound for deterministic checks
   allow_approval_commands: false  # fail closed on unrecognized commands
-  snapshot_file_limit: 200    # base-revision files fetched per run
+  snapshot_file_limit: 200    # base-revision files kept from the tarball snapshot per run
 
 quotas:
   github_daily: 1000

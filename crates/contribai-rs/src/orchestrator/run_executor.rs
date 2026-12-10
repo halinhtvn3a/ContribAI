@@ -147,7 +147,7 @@ pub trait RunEnvironment: Send + Sync {
 
     /// Materialize the run workspace at the attested base SHA.
     ///
-    /// The default writes the API snapshot — which may be incomplete.
+    /// The default writes the tarball snapshot — which may be incomplete.
     /// Environments with git transport should override with a clone or
     /// worktree: a truncated snapshot is not a valid test workspace. The
     /// executor judges completeness itself via [`materialization_gaps`]

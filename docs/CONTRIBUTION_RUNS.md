@@ -70,9 +70,11 @@ and that exact revision. Missing or invalid consent ends the run as `NeedsAuthor
 
 ### Prepare
 
-Materializes an isolated workspace containing a bounded snapshot of repository files at the
-attested base SHA. File count and per-file size are limited by `run.snapshot_file_limit` and
-internal byte caps; binary files are skipped.
+Downloads the whole repository as one tarball at the attested base SHA and extracts it safely
+into an isolated workspace: absolute paths, `..` components, symlinks, and non-regular entries
+are rejected; total download and extraction sizes are capped. File count and per-file size are
+limited by `run.snapshot_file_limit` and internal byte caps; binary files are skipped. Every
+skipped file is accounted, and a snapshot that cannot be proven complete blocks the run.
 
 ### Understand
 

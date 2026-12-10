@@ -21,10 +21,15 @@ const GITHUB_API: &str = "https://api.github.com";
 const MAX_REQUEST_ATTEMPTS: u32 = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(120);
 const MAX_ERROR_BODY_CHARS: usize = 4_096;
+/// Maximum compressed bytes downloaded for a repository tarball.
+const MAX_TARBALL_BYTES: usize = 128 * 1024 * 1024;
 
 /// Async GitHub REST API client.
 pub struct GitHubClient {
     client: Client,
+    /// Client that never auto-follows redirects, so a cross-host hop can be
+    /// re-issued with authentication intact (tarball → codeload).
+    no_redirect_client: Client,
     #[allow(dead_code)]
     token: String,
     /// Base URL for API requests (default: https://api.github.com).
@@ -64,13 +69,20 @@ impl GitHubClient {
         headers.insert(USER_AGENT, HeaderValue::from_static("ContribAI/5.6"));
 
         let client = Client::builder()
-            .default_headers(headers)
+            .default_headers(headers.clone())
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| ContribError::GitHub(format!("Failed to build HTTP client: {}", e)))?;
+        let no_redirect_client = Client::builder()
+            .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| ContribError::GitHub(format!("Failed to build HTTP client: {e}")))?;
 
         Ok(Self {
             client,
+            no_redirect_client,
             token: token.to_string(),
             base_url: GITHUB_API.to_string(),
             rate_limit_buffer,
@@ -550,6 +562,77 @@ impl GitHubClient {
             })
             .collect();
         Ok((nodes, truncated))
+    }
+
+    /// Download the whole repository as a gzip tarball at an exact commit SHA.
+    pub async fn get_tarball(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>> {
+        self.get_tarball_capped(owner, repo, sha, MAX_TARBALL_BYTES)
+            .await
+    }
+
+    async fn get_tarball_capped(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        cap: usize,
+    ) -> Result<Vec<u8>> {
+        self.maybe_throttle().await;
+        let url = format!("{}/repos/{owner}/{repo}/tarball/{sha}", self.base_url);
+        // First hop without auto-redirect: reqwest strips Authorization on
+        // cross-host redirects, and the codeload hop needs it for private repos.
+        let response = self
+            .no_redirect_client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| ContribError::GitHub(format!("HTTP error: {e}")))?;
+        self.track_rate_limit(&response);
+
+        let mut response = if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    ContribError::GitHub("tarball redirect without location header".into())
+                })?
+                .to_string();
+            self.request_raw(reqwest::Method::GET, &location, None)
+                .await?
+        } else if response.status().is_success() {
+            response
+        } else {
+            let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || (status == StatusCode::FORBIDDEN
+                    && response
+                        .headers()
+                        .get("x-ratelimit-remaining")
+                        .is_some_and(|v| v == "0"))
+            {
+                return Err(ContribError::RateLimit {
+                    reset_at: Self::rate_limit_reset_description(response.headers()),
+                });
+            }
+            let body = Self::bounded_error_body(response.text().await.unwrap_or_default());
+            return Err(ContribError::GitHub(format!(
+                "GitHub API error {}: {}",
+                status.as_u16(),
+                body
+            )));
+        };
+
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if buf.len() + chunk.len() > cap {
+                return Err(ContribError::GitHub(format!(
+                    "tarball download exceeds {cap} byte cap"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
     }
 
     /// Get the content of a file from the repository.
@@ -1521,6 +1604,76 @@ mod tests {
             "name": "hello-world",
             "full_name": "octocat/hello-world"
         })
+    }
+
+    #[tokio::test]
+    async fn tarball_follows_redirect_and_returns_bytes() {
+        let server = MockServer::start().await;
+        let sha = "a".repeat(40);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/tarball/{sha}")))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/archive", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/archive"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"archive-bytes".to_vec()))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new("token", 0)
+            .unwrap()
+            .with_base_url(&server.uri());
+        let bytes = client.get_tarball("o", "r", &sha).await.unwrap();
+        assert_eq!(bytes, b"archive-bytes");
+    }
+
+    #[tokio::test]
+    async fn tarball_direct_response_returns_bytes() {
+        let server = MockServer::start().await;
+        let sha = "b".repeat(40);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/tarball/{sha}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"direct".to_vec()))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new("token", 0)
+            .unwrap()
+            .with_base_url(&server.uri());
+        let bytes = client.get_tarball("o", "r", &sha).await.unwrap();
+        assert_eq!(bytes, b"direct");
+    }
+
+    #[tokio::test]
+    async fn tarball_not_found_is_error() {
+        let server = MockServer::start().await;
+        let sha = "c".repeat(40);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/tarball/{sha}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new("token", 0)
+            .unwrap()
+            .with_base_url(&server.uri());
+        assert!(client.get_tarball("o", "r", &sha).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tarball_cap_aborts_oversized_download() {
+        let server = MockServer::start().await;
+        let sha = "d".repeat(40);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/tarball/{sha}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 64]))
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new("token", 0)
+            .unwrap()
+            .with_base_url(&server.uri());
+        assert!(client.get_tarball_capped("o", "r", &sha, 16).await.is_err());
     }
 
     #[test]

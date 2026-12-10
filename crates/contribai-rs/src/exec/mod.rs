@@ -9,5 +9,6 @@
 //! evidence before any human review or submission gate.
 
 pub mod adapters;
+pub mod archive;
 pub mod runner;
 pub mod workspace;

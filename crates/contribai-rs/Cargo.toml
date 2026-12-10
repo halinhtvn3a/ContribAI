@@ -61,6 +61,10 @@ tree-sitter-c-sharp = "0.23"
 tree-sitter-html = "0.23"
 tree-sitter-css = "0.25"
 
+# Repository snapshot archives (tarball download + safe extraction)
+tar = "0.4"
+flate2 = "1"
+
 # Utilities
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }

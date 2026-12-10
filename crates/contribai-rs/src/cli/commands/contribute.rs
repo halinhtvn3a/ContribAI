@@ -14,12 +14,13 @@ use contribai::core::admission::{is_full_commit_sha, ContributionPermit, CONSENT
 use contribai::core::challenge::ChallengeFinding;
 use contribai::core::error::{ContribError, Result as CoreResult};
 use contribai::core::evidence_v3::EvidenceCapsuleV3;
-use contribai::core::materialization::{BaseSnapshot, SkipReason, SkippedFile};
+use contribai::core::materialization::BaseSnapshot;
 use contribai::core::models::{Contribution, FileChange, PrResult, Repository};
 use contribai::core::prompt_sanitize::{hardened_system_prompt, sanitize_for_prompt};
 use contribai::core::run::{ContributionRun, RunState};
 use contribai::core::task_spec::TaskSpec;
 use contribai::exec::adapters;
+use contribai::exec::archive::{extract_base_snapshot, ArchiveLimits};
 use contribai::exec::workspace::{WorkspaceView, VIEW_READ_LIMIT};
 use contribai::github::client::GitHubClient;
 use contribai::llm::provider::LlmProvider;
@@ -33,14 +34,6 @@ use contribai::pr::manager::PrManager;
 
 use crate::cli::common::{create_github, create_llm, create_memory, load_config, parse_github_url};
 
-/// Maximum bytes fetched per file.
-const SNAPSHOT_FILE_BYTES: usize = 64 * 1024;
-/// Extensions skipped in the snapshot (binary/non-reviewable).
-const BINARY_EXTENSIONS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".tar", ".woff", ".woff2",
-    ".ttf", ".eot", ".mp4", ".mp3", ".wasm", ".so", ".dll", ".exe", ".dylib", ".jar", ".class",
-    ".o", ".a", ".lockb",
-];
 /// Repo-relative paths listed to the model, bounded.
 const CONTEXT_PATH_LIST_LIMIT: usize = 200;
 /// Files inlined into solver context, bounded.
@@ -134,68 +127,12 @@ impl RunEnvironment for LiveRunEnv<'_> {
 
     async fn fetch_base_snapshot(&self, repo: &str, base_sha: &str) -> CoreResult<BaseSnapshot> {
         let (owner, name) = Self::split(repo)?;
-        let (tree, truncated) = self
-            .github
-            .get_file_tree_verbose(owner, name, Some(base_sha))
-            .await?;
-        let mut files = Vec::new();
-        let mut skipped = Vec::new();
-        for node in &tree {
-            if node.node_type != "blob" {
-                continue;
-            }
-            if files.len() >= self.snapshot_file_limit {
-                skipped.push(SkippedFile {
-                    path: node.path.clone(),
-                    reason: SkipReason::OverLimit,
-                    size: node.size,
-                });
-                continue;
-            }
-            if node.size > SNAPSHOT_FILE_BYTES as i64 {
-                skipped.push(SkippedFile {
-                    path: node.path.clone(),
-                    reason: SkipReason::Oversized,
-                    size: node.size,
-                });
-                continue;
-            }
-            let lower = node.path.to_ascii_lowercase();
-            if BINARY_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
-                skipped.push(SkippedFile {
-                    path: node.path.clone(),
-                    reason: SkipReason::BinaryExtension,
-                    size: node.size,
-                });
-                continue;
-            }
-            match self
-                .github
-                .get_file_content(owner, name, &node.path, Some(base_sha))
-                .await
-            {
-                Ok(content) => files.push((node.path.clone(), content.into_bytes())),
-                Err(_) => skipped.push(SkippedFile {
-                    path: node.path.clone(),
-                    reason: SkipReason::FetchError,
-                    size: node.size,
-                }),
-            }
-        }
-        if truncated {
-            // GitHub cut the listing short — every path beyond the cap is
-            // unknown, so record the listing itself as a gap source.
-            skipped.push(SkippedFile {
-                path: "<tree>".into(),
-                reason: SkipReason::ListingTruncated,
-                size: 0,
-            });
-        }
-        Ok(BaseSnapshot {
-            files,
-            skipped,
-            truncated,
-        })
+        let archive = self.github.get_tarball(owner, name, base_sha).await?;
+        let limits = ArchiveLimits {
+            max_files: self.snapshot_file_limit,
+            ..ArchiveLimits::default()
+        };
+        extract_base_snapshot(&archive, &limits)
     }
 
     async fn task_inputs(&self, repo: &str, issue: Option<i64>) -> CoreResult<OwnedTaskInputs> {

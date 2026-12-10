@@ -76,11 +76,46 @@ fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
 
 // ── Mock GitHub ──────────────────────────────────────────────────────────
 
-/// Mount a repo backed by fixture files: details, branch head, recursive
-/// tree, per-file contents, the issue, and an empty comment list.
+/// Build a GitHub-shaped tarball (root dir `{owner}-{repo}-{sha}/`) from
+/// fixture files. `size_overrides` pad a file's real content up to the
+/// declared size — e.g. an oversized blob the snapshot must skip.
+fn fixture_tarball(files: &[(String, String)], size_overrides: &[(&str, i64)]) -> Vec<u8> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let root = format!("{OWNER}-{REPO}-{BASE_SHA}");
+    let mut tar = tar::Builder::new(Vec::new());
+    for (rel, content) in files {
+        let mut data = content.clone().into_bytes();
+        if let Some((_, size)) = size_overrides.iter().find(|(name, _)| name == rel) {
+            let target = *size as usize;
+            if target > data.len() {
+                let padding = target - data.len();
+                let mut pad = format!("\n# ").into_bytes();
+                pad.resize(padding, b'x');
+                data.extend_from_slice(&pad);
+            }
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        tar.append_data(&mut header, format!("{root}/{rel}"), &data[..])
+            .expect("fixture tar entry");
+    }
+    let raw = tar.into_inner().expect("fixture tar");
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw).expect("gzip write");
+    enc.finish().expect("gzip finish")
+}
+
+/// Mount a repo backed by fixture files: details, branch head, tarball
+/// snapshot, per-file contents (consent manifest reads), the issue, and an
+/// empty comment list.
 ///
-/// `size_overrides` lets a test declare a tree size different from the
-/// content length — e.g. an oversized blob the snapshot must skip.
+/// `truncated` serves a gzip stream cut in half — an archive that cannot be
+/// fully extracted must fail the run closed.
 async fn mount_fixture_repo(
     server: &MockServer,
     files: &[(String, String)],
@@ -102,32 +137,16 @@ async fn mount_fixture_repo(
         .mount(server)
         .await;
 
-    let tree: Vec<Value> = files
-        .iter()
-        .map(|(p, c)| {
-            let size = size_overrides
-                .iter()
-                .find(|(name, _)| name == p)
-                .map(|(_, size)| *size)
-                .unwrap_or(c.len() as i64);
-            json!({
-                "path": p,
-                "type": "blob",
-                "size": size,
-                "sha": "blobsha"
-            })
-        })
-        .collect();
+    let mut archive = fixture_tarball(files, size_overrides);
+    if truncated {
+        archive.truncate(archive.len() / 2);
+    }
     Mock::given(method("GET"))
-        .and(wiremock::matchers::path_regex(format!(
-            r"/repos/{}/{}/git/trees/.*",
-            OWNER, REPO
+        .and(path(format!(
+            "/repos/{}/{}/tarball/{}",
+            OWNER, REPO, BASE_SHA
         )))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "sha": BASE_SHA,
-            "tree": tree,
-            "truncated": truncated
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
         .mount(server)
         .await;
 
@@ -457,7 +476,9 @@ async fn missing_consent_manifest_needs_authorization() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn truncated_tree_listing_blocks_before_validation() {
+async fn corrupt_archive_fails_closed() {
+    // A tarball that cannot be fully extracted is not a workspace: the run
+    // must stop before any model call or validation, never "repair" itself.
     let files = fixture_files("python_bug");
     let github = MockServer::start().await;
     let llm = MockServer::start().await;
@@ -476,13 +497,15 @@ async fn truncated_tree_listing_blocks_before_validation() {
     write_config(dir.path(), &github.uri(), &llm.uri());
 
     let out = contribute(dir.path(), &[]);
+    assert!(!out.status.success(), "corrupt archive must fail the run");
     let report = stdout_json(&out);
-    assert!(!out.status.success(), "truncated listing must fail the run");
-    assert_eq!(report["state"], "blocked");
-    assert!(report["terminal_reason"]
-        .as_str()
-        .unwrap_or("")
-        .contains("truncated"));
+    assert_ne!(report["state"], "ready_for_review");
+    assert_ne!(report["state"], "submitted");
+    let llm_requests = llm.received_requests().await.unwrap_or_default();
+    assert!(
+        llm_requests.is_empty(),
+        "no model call may happen on an unextractable snapshot"
+    );
     assert_read_only(&github).await;
 }
 
