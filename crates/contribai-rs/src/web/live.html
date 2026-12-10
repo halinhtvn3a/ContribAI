@@ -1,0 +1,1096 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ContribAI — Live Hunt Monitor</title>
+<style>
+  :root {
+    --bg: #06090f;
+    --surface: #0c1219;
+    --raised: #111a24;
+    --border: #1d2b3a;
+    --border-soft: #16222e;
+    --text: #d7e2ec;
+    --muted: #7d8fa1;
+    --faint: #46586a;
+    --green: #35e08a;
+    --green-dim: #1a7a4a;
+    --cyan: #38d6e0;
+    --amber: #f5b83d;
+    --red: #ff5d5d;
+    --magenta: #d98cf5;
+    --blue: #6aa6ff;
+    --mono: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    background: var(--bg); color: var(--text); font-family: var(--sans);
+    min-height: 100vh; font-size: 14px; line-height: 1.5;
+    background-image:
+      radial-gradient(1100px 500px at 85% -10%, rgba(53,224,138,0.05), transparent 60%),
+      radial-gradient(900px 500px at -10% 110%, rgba(56,214,224,0.045), transparent 60%);
+    background-attachment: fixed;
+  }
+  body::after {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 999;
+    background: repeating-linear-gradient(0deg, rgba(255,255,255,0.012) 0 1px, transparent 1px 3px);
+  }
+  ::-webkit-scrollbar { width: 9px; height: 9px; }
+  ::-webkit-scrollbar-track { background: var(--surface); }
+  ::-webkit-scrollbar-thumb { background: #1d3a2f; border-radius: 6px; border: 2px solid var(--surface); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--green-dim); }
+  * { scrollbar-width: thin; scrollbar-color: #1d3a2f var(--surface); }
+
+  a { color: var(--cyan); }
+  button { font-family: inherit; }
+
+  /* ── Top bar ─────────────────────────────────────────── */
+  header {
+    position: sticky; top: 0; z-index: 50;
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 10px 20px;
+    background: linear-gradient(90deg, rgba(12,18,25,0.97), rgba(17,26,36,0.97));
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(8px);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-family: var(--mono); }
+  .radar {
+    width: 26px; height: 26px; border-radius: 50%; position: relative; flex: none;
+    border: 1px solid var(--green-dim);
+    background: radial-gradient(circle, rgba(53,224,138,0.12) 0%, transparent 70%);
+    overflow: hidden;
+  }
+  .radar::before {
+    content: ""; position: absolute; inset: 0; border-radius: 50%;
+    background: conic-gradient(from 0deg, rgba(53,224,138,0.55), transparent 70deg);
+    animation: sweep 3.2s linear infinite;
+  }
+  .radar::after {
+    content: ""; position: absolute; left: 50%; top: 50%; width: 3px; height: 3px;
+    background: var(--green); border-radius: 50%; transform: translate(-50%,-50%);
+    box-shadow: 0 0 6px var(--green);
+  }
+  @keyframes sweep { to { transform: rotate(360deg); } }
+  .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.06em; color: var(--text); }
+  .brand h1 em { font-style: normal; color: var(--green); }
+  .brand small { display: block; font-size: 10px; color: var(--muted); letter-spacing: 0.18em; }
+  .pill {
+    font-family: var(--mono); font-size: 11px; padding: 3px 10px; border-radius: 20px;
+    border: 1px solid var(--border); color: var(--muted); background: var(--surface);
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 7px var(--green); animation: pulse 1.8s infinite; }
+  .dot.off { background: var(--red); box-shadow: 0 0 7px var(--red); animation: none; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .pill.armed { border-color: var(--amber); color: var(--amber); }
+  .pill.readonly { border-color: var(--border); }
+  header .spacer { flex: 1; }
+  header select, header input[type="search"] {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; font-family: var(--mono);
+  }
+  .navlink { font-family: var(--mono); font-size: 12px; text-decoration: none; color: var(--muted); border: 1px solid var(--border); padding: 4px 12px; border-radius: 20px; transition: all .2s; }
+  .navlink:hover { color: var(--green); border-color: var(--green-dim); }
+
+  /* ── Layout ──────────────────────────────────────────── */
+  main {
+    display: grid; grid-template-columns: 330px minmax(0, 1fr);
+    gap: 14px; padding: 14px 20px 40px; max-width: 1720px; margin: 0 auto;
+    align-items: start;
+  }
+  aside { display: flex; flex-direction: column; gap: 14px; position: sticky; top: 62px; }
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; animation: rise .45s ease both;
+  }
+  .panel:nth-child(2) { animation-delay: .08s; }
+  @keyframes rise { from { transform: translateY(10px); } to { transform: none; } }
+  .panel-head {
+    display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+    border-bottom: 1px solid var(--border-soft);
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.16em; color: var(--muted);
+  }
+  .panel-head .grow { flex: 1; }
+  .panel-head b { color: var(--green); font-weight: 600; }
+
+  /* ── Hunt board ──────────────────────────────────────── */
+  #hunt-round { font-family: var(--mono); font-size: 11px; color: var(--cyan); }
+  #hunt-list { max-height: 340px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .hunt-repo {
+    background: var(--raised); border: 1px solid var(--border-soft); border-left: 3px solid var(--faint);
+    border-radius: 8px; padding: 7px 10px; font-size: 12px; transition: border-color .2s;
+  }
+  .hunt-repo .name { font-family: var(--mono); font-size: 12px; color: var(--text); word-break: break-all; }
+  .hunt-repo .meta { color: var(--muted); font-size: 11px; margin-top: 2px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .hunt-repo.st-running { border-left-color: var(--green); }
+  .hunt-repo.st-running .name::after { content: " ▸"; color: var(--green); animation: pulse 1.2s infinite; }
+  .hunt-repo.st-done { border-left-color: var(--blue); }
+  .hunt-repo.st-skipped { border-left-color: var(--faint); opacity: 0.75; }
+  .hunt-repo.st-blocked { border-left-color: var(--red); }
+  .hunt-repo .reason { color: var(--amber); font-size: 11px; }
+  .hunt-repo.st-blocked .reason { color: var(--red); }
+
+  /* ── Event feed ──────────────────────────────────────── */
+  .chips { display: flex; gap: 5px; flex-wrap: wrap; padding: 8px 10px 0; }
+  .chip {
+    font-family: var(--mono); font-size: 10px; padding: 2px 9px; border-radius: 12px; cursor: pointer;
+    border: 1px solid var(--border); background: transparent; color: var(--muted); transition: all .15s;
+  }
+  .chip:hover { border-color: var(--green-dim); color: var(--text); }
+  .chip.on { background: rgba(53,224,138,0.12); border-color: var(--green-dim); color: var(--green); }
+  #feed { max-height: 420px; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+  .ev { font-size: 11.5px; padding: 5px 8px; border-radius: 6px; background: var(--raised); border: 1px solid var(--border-soft); animation: evIn .3s ease both; }
+  @keyframes evIn { from { transform: translateX(-8px); } to { transform: none; } }
+  .ev time { font-family: var(--mono); color: var(--faint); font-size: 10px; margin-right: 6px; }
+  .ev .tag { font-family: var(--mono); font-size: 9.5px; padding: 1px 6px; border-radius: 8px; margin-right: 6px; border: 1px solid; }
+  .tag-hunt { color: var(--green); border-color: var(--green-dim); }
+  .tag-analysis { color: var(--cyan); border-color: #1a5f66; }
+  .tag-generation { color: var(--amber); border-color: #6e5420; }
+  .tag-admission { color: var(--magenta); border-color: #5d3a6e; }
+  .tag-pr { color: var(--blue); border-color: #2a4a7a; }
+  .tag-pipeline { color: var(--muted); border-color: var(--border); }
+  .ev .body { color: var(--text); }
+  .ev.bad .body { color: var(--red); }
+
+  /* ── Runs strip ──────────────────────────────────────── */
+  #runs-strip { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 10px; }
+  .run-card {
+    flex: none; width: 230px; cursor: pointer; text-align: left;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; color: var(--text); transition: all .18s; position: relative;
+  }
+  .run-card:hover { border-color: var(--green-dim); transform: translateY(-2px); }
+  .run-card.sel { border-color: var(--green); box-shadow: 0 0 0 1px var(--green-dim), 0 6px 18px rgba(53,224,138,0.08); }
+  .run-card .repo { font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+  .run-card .sub { color: var(--muted); font-size: 11px; margin-top: 3px; display: flex; justify-content: space-between; gap: 6px; }
+  .run-card.active::before {
+    content: ""; position: absolute; top: 10px; right: 10px; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--green); box-shadow: 0 0 8px var(--green); animation: pulse 1.4s infinite;
+  }
+
+  .badge {
+    display: inline-block; font-family: var(--mono); font-size: 10px; padding: 1px 8px;
+    border-radius: 10px; border: 1px solid; white-space: nowrap;
+  }
+  .st-discovered { color: var(--muted); border-color: var(--faint); }
+  .st-authorized, .st-validating { color: var(--cyan); border-color: #1a5f66; }
+  .st-prepared, .st-submitted { color: var(--blue); border-color: #2a4a7a; }
+  .st-reproducing, .st-planned, .st-repairing { color: var(--amber); border-color: #6e5420; }
+  .st-executing, .st-approved { color: var(--green); border-color: var(--green-dim); }
+  .st-challenging, .st-ready_for_review { color: var(--magenta); border-color: #5d3a6e; }
+  .st-blocked, .st-needs_authorization, .st-failed { color: var(--red); border-color: #6e2a2a; }
+  .st-expired, .st-cancelled { color: var(--faint); border-color: var(--border); }
+
+  /* ── Detail ──────────────────────────────────────────── */
+  #detail { display: flex; flex-direction: column; gap: 14px; }
+  .detail-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; padding: 14px 16px 0; }
+  .detail-head h2 { font-family: var(--mono); font-size: 17px; font-weight: 600; word-break: break-all; }
+  .detail-head .issue { color: var(--cyan); }
+  .rid { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+
+  .stepper { display: flex; align-items: flex-start; gap: 0; padding: 16px 16px 6px; overflow-x: auto; }
+  .step { flex: 1; min-width: 72px; text-align: center; position: relative; }
+  .step .node {
+    width: 14px; height: 14px; border-radius: 50%; margin: 0 auto; position: relative; z-index: 2;
+    background: var(--raised); border: 2px solid var(--faint); transition: all .3s;
+  }
+  .step::before {
+    content: ""; position: absolute; top: 7px; left: -50%; width: 100%; height: 2px;
+    background: var(--border); z-index: 1;
+  }
+  .step:first-child::before { display: none; }
+  .step .lbl { font-family: var(--mono); font-size: 9px; color: var(--faint); margin-top: 6px; letter-spacing: 0.02em; }
+  .step.done .node { background: var(--green-dim); border-color: var(--green-dim); }
+  .step.done::before { background: var(--green-dim); }
+  .step.done .lbl { color: var(--muted); }
+  .step.now .node { background: var(--green); border-color: var(--green); box-shadow: 0 0 10px rgba(53,224,138,0.7); animation: pulse 1.6s infinite; }
+  .step.now .lbl { color: var(--green); font-weight: 700; }
+  .step.dead .node { background: var(--red); border-color: var(--red); box-shadow: 0 0 8px rgba(255,93,93,0.5); }
+  .step.dead .lbl { color: var(--red); }
+  .repair-note { font-family: var(--mono); font-size: 11px; color: var(--amber); padding: 0 16px 8px; }
+
+  .banner { margin: 0 16px; padding: 10px 14px; border-radius: 8px; font-size: 13px; border: 1px solid; }
+  .banner.bad { background: rgba(255,93,93,0.08); border-color: #6e2a2a; color: #ffb4b4; }
+  .banner.warn { background: rgba(245,184,61,0.07); border-color: #6e5420; color: #ffd98a; }
+  .banner.review { background: rgba(217,140,245,0.07); border-color: #5d3a6e; color: #e9c8f7; }
+  .banner.ok { background: rgba(53,224,138,0.07); border-color: var(--green-dim); color: #a9f0cb; }
+  .banner b { font-family: var(--mono); }
+
+  .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; padding: 12px 16px; }
+  .meta-cell { background: var(--raised); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; }
+  .meta-cell .k { font-family: var(--mono); font-size: 9.5px; letter-spacing: 0.12em; color: var(--faint); text-transform: uppercase; }
+  .meta-cell .v { font-family: var(--mono); font-size: 12px; color: var(--text); margin-top: 2px; word-break: break-all; }
+  .meta-cell .v.good { color: var(--green); } .meta-cell .v.bad { color: var(--red); } .meta-cell .v.warn { color: var(--amber); }
+
+  .tabs { display: flex; gap: 4px; padding: 0 16px; border-bottom: 1px solid var(--border-soft); flex-wrap: wrap; }
+  .tab {
+    background: none; border: none; border-bottom: 2px solid transparent; cursor: pointer;
+    font-family: var(--mono); font-size: 12px; color: var(--muted); padding: 8px 12px; transition: all .15s;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.on { color: var(--green); border-bottom-color: var(--green); }
+  .tab .count { font-size: 10px; color: var(--faint); margin-left: 4px; }
+  .tab-body { padding: 14px 16px 16px; min-height: 180px; }
+
+  table.checks { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.checks th { text-align: left; font-family: var(--mono); font-size: 10px; letter-spacing: 0.1em; color: var(--faint); padding: 5px 8px; border-bottom: 1px solid var(--border-soft); text-transform: uppercase; }
+  table.checks td { padding: 6px 8px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+  table.checks tr:last-child td { border-bottom: none; }
+  .res-pass { color: var(--green); } .res-fail { color: var(--red); } .res-skipped { color: var(--amber); }
+  .req-tag { font-family: var(--mono); font-size: 9px; color: var(--magenta); border: 1px solid #5d3a6e; border-radius: 8px; padding: 0 5px; margin-left: 5px; }
+  details.output summary { cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--cyan); }
+  details.output pre {
+    margin-top: 6px; background: var(--bg); border: 1px solid var(--border-soft); border-radius: 6px;
+    padding: 8px 10px; font-size: 11px; color: var(--muted); overflow-x: auto; max-height: 220px; white-space: pre-wrap; word-break: break-word;
+  }
+  .mechanism { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  .finding { background: var(--raised); border: 1px solid var(--border-soft); border-left: 3px solid var(--magenta); border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; font-size: 12.5px; }
+  .finding.sev-critical { border-left-color: var(--red); }
+  .finding.sev-high { border-left-color: var(--amber); }
+  .finding.sev-low { border-left-color: var(--faint); }
+  .finding.resolved { opacity: 0.6; }
+  .finding .head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 3px; }
+  .finding .path { font-family: var(--mono); font-size: 11px; color: var(--cyan); }
+  .finding.resolved .summary { text-decoration: line-through; }
+
+  .diff-pre {
+    background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.55; padding: 10px 0;
+    overflow: auto; max-height: 460px; white-space: pre;
+  }
+  .diff-pre .dl { padding: 0 12px; display: block; }
+  .diff-pre .add { background: rgba(53,224,138,0.09); color: #a9f0cb; }
+  .diff-pre .del { background: rgba(255,93,93,0.08); color: #ffb4b4; }
+  .diff-pre .hunk { color: var(--cyan); }
+  .diff-pre .fhead { color: var(--magenta); font-weight: 600; }
+  .diff-pre .ctx { color: var(--muted); }
+
+  .kv-list { font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; }
+  .kv-list .row { display: flex; gap: 10px; }
+  .kv-list .k { font-family: var(--mono); color: var(--faint); min-width: 150px; font-size: 11px; padding-top: 1px; }
+  .surface-lines { font-family: var(--mono); font-size: 11.5px; color: var(--muted); background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px; padding: 10px 12px; white-space: pre-wrap; }
+
+  /* ── Actions ─────────────────────────────────────────── */
+  .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 16px; border-top: 1px solid var(--border-soft); background: rgba(17,26,36,0.5); }
+  .btn {
+    font-family: var(--mono); font-size: 12.5px; padding: 8px 18px; border-radius: 8px; cursor: pointer;
+    border: 1px solid; transition: all .18s; letter-spacing: 0.03em;
+  }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-approve { background: rgba(53,224,138,0.14); border-color: var(--green-dim); color: var(--green); }
+  .btn-approve:not(:disabled):hover { background: rgba(53,224,138,0.28); box-shadow: 0 0 14px rgba(53,224,138,0.25); }
+  .btn-reject { background: transparent; border-color: #6e2a2a; color: var(--red); }
+  .btn-reject:not(:disabled):hover { background: rgba(255,93,93,0.12); }
+  .btn-submit { background: rgba(106,166,255,0.14); border-color: #2a4a7a; color: var(--blue); }
+  .btn-submit:not(:disabled):hover { background: rgba(106,166,255,0.28); box-shadow: 0 0 14px rgba(106,166,255,0.25); }
+  .btn-ghost { background: transparent; border-color: var(--border); color: var(--muted); }
+  .btn-ghost:hover { color: var(--text); border-color: var(--faint); }
+  .ack { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; color: var(--muted); max-width: 420px; cursor: pointer; }
+  .ack input { accent-color: var(--green); margin-top: 2px; }
+  .fp { font-family: var(--mono); font-size: 10.5px; color: var(--faint); word-break: break-all; }
+  .action-note { font-size: 11.5px; color: var(--amber); font-family: var(--mono); }
+
+  /* ── Empty / hero ────────────────────────────────────── */
+  .hero { padding: 40px 30px; text-align: center; }
+  .hero .radar { width: 64px; height: 64px; margin: 0 auto 18px; }
+  .hero h2 { font-family: var(--mono); font-size: 18px; color: var(--green); letter-spacing: 0.08em; margin-bottom: 8px; }
+  .hero p { color: var(--muted); max-width: 560px; margin: 0 auto 18px; }
+  .hero .cmds { display: flex; flex-direction: column; gap: 8px; max-width: 620px; margin: 0 auto; text-align: left; }
+  .hero code {
+    font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--border-soft);
+    border-radius: 8px; padding: 9px 14px; color: var(--cyan); display: block;
+  }
+  .hero code span { color: var(--faint); }
+  .empty-note { color: var(--faint); font-size: 12px; padding: 14px; text-align: center; font-family: var(--mono); }
+
+  /* ── Modal & toast ───────────────────────────────────── */
+  #modal-back {
+    position: fixed; inset: 0; background: rgba(4,7,11,0.78); backdrop-filter: blur(3px);
+    display: none; align-items: center; justify-content: center; z-index: 200; padding: 20px;
+  }
+  #modal-back.open { display: flex; }
+  #modal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    max-width: 560px; width: 100%; padding: 22px 24px; animation: rise .25s ease both;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+  }
+  #modal h3 { font-family: var(--mono); font-size: 15px; margin-bottom: 12px; color: var(--text); }
+  #modal .mbody { font-size: 13px; color: var(--muted); margin-bottom: 18px; max-height: 300px; overflow-y: auto; }
+  #modal .mbody .kv-list .v { color: var(--text); word-break: break-all; }
+  #modal .mactions { display: flex; gap: 10px; justify-content: flex-end; }
+  #toasts { position: fixed; bottom: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 300; max-width: 420px; }
+  .toast {
+    background: var(--raised); border: 1px solid var(--green-dim); border-left: 3px solid var(--green);
+    color: var(--text); border-radius: 8px; padding: 10px 14px; font-size: 12.5px;
+    animation: evIn .25s ease both; box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+  }
+  .toast.err { border-color: #6e2a2a; border-left-color: var(--red); }
+  .toast a { word-break: break-all; }
+
+  #conn-banner { display: none; margin: 10px 20px 0; padding: 8px 14px; border-radius: 8px; background: rgba(255,93,93,0.1); border: 1px solid #6e2a2a; color: #ffb4b4; font-family: var(--mono); font-size: 12px; }
+
+  @media (max-width: 1100px) {
+    main { grid-template-columns: 1fr; }
+    aside { position: static; order: 2; }
+    #section-main { order: 1; }
+    #hunt-list, #feed { max-height: 260px; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="radar" aria-hidden="true"></div>
+    <div>
+      <h1>CONTRIB<em>AI</em> // HUNT MONITOR</h1>
+      <small>LIVE PIPELINE TELEMETRY</small>
+    </div>
+  </div>
+  <span class="pill" id="conn-pill"><span class="dot" id="conn-dot"></span><span id="conn-text">CONNECTING</span></span>
+  <span class="pill readonly" id="cap-pill">READ-ONLY</span>
+  <span class="pill" id="ver-pill">v…</span>
+  <span class="spacer"></span>
+  <label class="pill" style="gap:6px;">poll
+    <select id="poll-rate" title="Refresh interval">
+      <option value="1000">1s</option>
+      <option value="1500" selected>1.5s</option>
+      <option value="3000">3s</option>
+      <option value="5000">5s</option>
+    </select>
+  </label>
+  <a class="navlink" href="/">PR statistics →</a>
+</header>
+
+<div id="conn-banner">Connection to the dashboard API lost — retrying…</div>
+
+<main>
+  <aside>
+    <section class="panel">
+      <div class="panel-head">
+        <b>HUNT RADAR</b><span class="grow"></span><span id="hunt-round">idle</span>
+      </div>
+      <div style="padding:8px 10px 0;">
+        <input type="search" id="hunt-search" placeholder="filter repos…" style="width:100%;background:var(--bg);border:1px solid var(--border-soft);color:var(--text);border-radius:6px;padding:5px 9px;font-family:var(--mono);font-size:11.5px;">
+      </div>
+      <div id="hunt-list"><div class="empty-note">No repos discovered yet.<br>Run <b>contribai hunt</b> to start.</div></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <b>EVENT STREAM</b><span class="grow"></span>
+        <button class="chip" id="feed-pause" title="Pause/resume the live feed">pause</button>
+      </div>
+      <div class="chips" id="feed-chips">
+        <button class="chip on" data-f="all">all</button>
+        <button class="chip" data-f="hunt">hunt</button>
+        <button class="chip" data-f="analysis">analysis</button>
+        <button class="chip" data-f="admission">admission</button>
+        <button class="chip" data-f="pr">pr</button>
+      </div>
+      <div id="feed"><div class="empty-note">Waiting for pipeline events…</div></div>
+    </section>
+  </aside>
+
+  <section id="section-main" style="display:flex;flex-direction:column;gap:14px;min-width:0;">
+    <div class="panel" style="padding:12px 14px;">
+      <div class="panel-head" style="border:none;padding:0 0 10px;">
+        <b>CONTRIBUTION RUNS</b><span class="grow"></span>
+        <select id="run-filter" style="background:var(--bg);border:1px solid var(--border-soft);color:var(--muted);border-radius:6px;padding:3px 8px;font-family:var(--mono);font-size:11px;">
+          <option value="all">all states</option>
+          <option value="active">active</option>
+          <option value="ready_for_review">awaiting review</option>
+          <option value="approved">approved</option>
+          <option value="submitted">submitted</option>
+          <option value="blocked">blocked / failed</option>
+        </select>
+      </div>
+      <div id="runs-strip"><div class="empty-note">No runs recorded.</div></div>
+    </div>
+
+    <div id="detail"></div>
+  </section>
+</main>
+
+<div id="modal-back">
+  <div id="modal" role="dialog" aria-modal="true">
+    <h3 id="modal-title"></h3>
+    <div class="mbody" id="modal-body"></div>
+    <div class="mactions">
+      <button class="btn btn-ghost" id="modal-cancel">Cancel</button>
+      <button class="btn" id="modal-confirm">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const S = {
+  apiKey: new URLSearchParams(location.search).get('api_key') || sessionStorage.getItem('contribai_api_key') || '',
+  cursor: 0, events: [], feedPaused: false, feedFilter: 'all',
+  runs: [], selected: null, detail: null, tab: 'tests',
+  huntRepos: new Map(), round: null, submitEnabled: false,
+  pollMs: 1500, reviewAck: false, ackFingerprint: null,
+  busyEvents: false, busyRuns: false, busyDetail: false,
+};
+if (S.apiKey) sessionStorage.setItem('contribai_api_key', S.apiKey);
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function apiUrl(path) {
+  if (!S.apiKey) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'api_key=' + encodeURIComponent(S.apiKey);
+}
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers);
+  if (S.apiKey) headers['X-API-Key'] = S.apiKey;
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(apiUrl(path), Object.assign({}, opts, { headers }));
+  let data = null;
+  try { data = await r.json(); } catch (_) {}
+  if (!r.ok) {
+    const msg = (data && data.error) ? data.error : ('HTTP ' + r.status);
+    const err = new Error(msg); err.status = r.status; throw err;
+  }
+  return data;
+}
+
+function toast(msg, isErr = false, html = false) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (isErr ? ' err' : '');
+  if (html) el.innerHTML = msg; else el.textContent = msg;
+  $('toasts').appendChild(el);
+  setTimeout(() => el.remove(), isErr ? 9000 : 5500);
+}
+
+function ago(ts) {
+  if (!ts) return '—';
+  const s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000);
+  if (s < 60) return Math.floor(s) + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+function countdown(ts) {
+  if (!ts) return '—';
+  const s = (new Date(ts).getTime() - Date.now()) / 1000;
+  if (s <= 0) return 'EXPIRED';
+  if (s < 3600) return Math.floor(s / 60) + 'm ' + Math.floor(s % 60) + 's left';
+  if (s < 86400) return (s / 3600).toFixed(1) + 'h left';
+  return (s / 86400).toFixed(1) + 'd left';
+}
+const shortSha = (sha) => sha ? sha.slice(0, 12) : '—';
+
+/* ── Connection / capability ─────────────────────────── */
+function setConn(ok) {
+  $('conn-dot').className = 'dot' + (ok ? '' : ' off');
+  $('conn-text').textContent = ok ? 'LIVE' : 'OFFLINE';
+  $('conn-banner').style.display = ok ? 'none' : 'block';
+}
+function setCapability(armed) {
+  S.submitEnabled = armed;
+  const pill = $('cap-pill');
+  pill.className = 'pill ' + (armed ? 'armed' : 'readonly');
+  pill.textContent = armed ? '⚠ SUBMIT ARMED' : 'READ-ONLY';
+  pill.title = armed
+    ? 'Server started with --allow-submit: approved runs can open draft PRs from this page.'
+    : 'Server started without --allow-submit: submission from this page is disabled.';
+}
+
+/* ── Event feed + hunt board ─────────────────────────── */
+const FAMILY = (t) => t.startsWith('hunt') || t.startsWith('discovery') ? 'hunt'
+  : t.startsWith('analysis') ? 'analysis'
+  : t.startsWith('generation') ? 'generation'
+  : t.startsWith('admission') ? 'admission'
+  : t.startsWith('pr') ? 'pr' : 'pipeline';
+
+function eventText(e) {
+  const d = e.data || {};
+  switch (e.type) {
+    case 'hunt_round_start': return 'Round ' + d.round + '/' + d.total + ' started';
+    case 'hunt_round_complete': return 'Round ' + d.round + ' complete — ' + d.repos + ' repos, ' + d.prs + ' PRs so far';
+    case 'discovery_complete': return 'Discovered ' + ((d.repos || []).length) + ' repo(s)' + (d.round ? ' in round ' + d.round : '');
+    case 'hunt_repo_skip': return d.repo + ' skipped — ' + (d.reason || 'filtered');
+    case 'hunt_repo_start': return 'Processing ' + d.repo + (d.dry_run ? ' (dry run)' : '');
+    case 'hunt_repo_complete': return d.repo + ': ' + d.findings + ' findings · ' + d.contributions + ' candidates · ' + d.prs + ' PRs · ' + d.blocked + ' blocked';
+    case 'analysis_start': return 'Analysis started: ' + d.repo;
+    case 'analysis_complete': return d.repo + ': ' + d.findings + ' findings';
+    case 'generation_start': return 'Generating candidate: ' + d.title;
+    case 'generation_complete': return 'Candidate generated: ' + (d.title || '');
+    case 'admission_decision': return d.repo + ' — ' + String(d.decision || '').toUpperCase() + ' at ' + d.stage;
+    case 'pr_created': return 'Draft PR #' + d.pr_number + ' created in ' + d.repo;
+    case 'pipeline_start': return 'Pipeline started' + (d.dry_run ? ' (dry run)' : '') + (d.repo ? ': ' + d.repo : '');
+    case 'pipeline_complete': return 'Pipeline complete: ' + d.repos + ' repos, ' + d.prs + ' PRs, ' + d.findings + ' findings';
+    case 'pipeline_error': return 'Pipeline error: ' + (d.error || d.message || '');
+    default: return e.type.replace(/_/g, ' ') + (d.repo ? ': ' + d.repo : '');
+  }
+}
+
+function applyEventToHunt(e) {
+  const d = e.data || {};
+  if (e.type === 'hunt_round_start') S.round = { current: d.round, total: d.total };
+  if (e.type === 'discovery_complete' && Array.isArray(d.repos)) {
+    for (const r of d.repos) {
+      if (!r || !r.full_name) continue;
+      const prev = S.huntRepos.get(r.full_name);
+      if (!prev || prev.status === 'found' || prev.status === 'skipped') {
+        S.huntRepos.set(r.full_name, {
+          status: 'found', stars: r.stars, language: r.language,
+          round: d.round || (S.round && S.round.current), seen: e.timestamp,
+        });
+      }
+    }
+  }
+  if (e.type === 'hunt_repo_skip' && d.repo) {
+    S.huntRepos.set(d.repo, Object.assign({}, S.huntRepos.get(d.repo), {
+      status: 'skipped', reason: d.reason, round: d.round, seen: e.timestamp,
+    }));
+  }
+  if (e.type === 'hunt_repo_start' && d.repo) {
+    S.huntRepos.set(d.repo, Object.assign({}, S.huntRepos.get(d.repo), {
+      status: 'running', reason: null, round: d.round, seen: e.timestamp,
+    }));
+  }
+  if (e.type === 'hunt_repo_complete' && d.repo) {
+    S.huntRepos.set(d.repo, Object.assign({}, S.huntRepos.get(d.repo), {
+      status: 'done', findings: d.findings, contributions: d.contributions,
+      prs: d.prs, blocked: d.blocked, round: d.round, seen: e.timestamp,
+    }));
+  }
+  if (e.type === 'admission_decision' && d.repo && d.decision === 'blocked') {
+    const prev = S.huntRepos.get(d.repo);
+    if (prev) S.huntRepos.set(d.repo, Object.assign({}, prev, { status: 'blocked', reason: 'submission blocked at ' + d.stage }));
+  }
+}
+
+function renderHuntBoard() {
+  const q = ($('hunt-search').value || '').toLowerCase();
+  $('hunt-round').textContent = S.round ? ('round ' + S.round.current + '/' + S.round.total) : 'idle';
+  const items = [...S.huntRepos.entries()]
+    .filter(([name]) => !q || name.toLowerCase().includes(q))
+    .sort((a, b) => new Date(b[1].seen || 0) - new Date(a[1].seen || 0))
+    .slice(0, 80);
+  if (!items.length) {
+    $('hunt-list').innerHTML = '<div class="empty-note">No repos discovered yet.<br>Run <b>contribai hunt</b> to start.</div>';
+    return;
+  }
+  $('hunt-list').innerHTML = items.map(([name, r]) => {
+    const meta = [];
+    if (r.stars != null) meta.push('★ ' + r.stars);
+    if (r.language) meta.push(esc(r.language));
+    if (r.round) meta.push('R' + r.round);
+    if (r.status === 'done') meta.push(r.findings + ' findings · ' + r.prs + ' PRs' + (r.blocked ? ' · ' + r.blocked + ' blocked' : ''));
+    const reason = r.reason ? '<div class="reason">' + esc(r.reason) + '</div>' : '';
+    return '<div class="hunt-repo st-' + r.status + '"><div class="name">' + esc(name) + '</div>' +
+      '<div class="meta"><span>' + r.status + '</span>' + meta.map(m => '<span>' + m + '</span>').join('') + '</div>' + reason + '</div>';
+  }).join('');
+}
+
+function renderFeed() {
+  const list = S.events.filter(e => S.feedFilter === 'all' || FAMILY(e.type) === S.feedFilter).slice(0, 250);
+  if (!list.length) {
+    $('feed').innerHTML = '<div class="empty-note">Waiting for pipeline events…</div>';
+    return;
+  }
+  $('feed').innerHTML = list.map(e => {
+    const fam = FAMILY(e.type);
+    const bad = e.type === 'pipeline_error' || (e.data && e.data.decision === 'blocked');
+    const t = new Date(e.timestamp);
+    const hh = String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') + ':' + String(t.getSeconds()).padStart(2, '0');
+    return '<div class="ev' + (bad ? ' bad' : '') + '"><time>' + hh + '</time>' +
+      '<span class="tag tag-' + fam + '">' + fam + '</span>' +
+      '<span class="body">' + esc(eventText(e)) + '</span></div>';
+  }).join('');
+}
+
+async function pollEvents() {
+  if (S.busyEvents || S.feedPaused) return;
+  S.busyEvents = true;
+  try {
+    const d = await api('/api/live/events?after=' + S.cursor + '&limit=200');
+    setConn(true);
+    if (d.events && d.events.length) {
+      for (const e of d.events) applyEventToHunt(e);
+      S.events = d.events.concat(S.events).slice(0, 600);
+      S.cursor = d.last_id;
+      renderFeed(); renderHuntBoard();
+    }
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) { setConn(true); toast('API key required — open /live?api_key=YOUR_KEY', true); S.feedPaused = true; $('feed-pause').textContent = 'resume'; }
+    else setConn(false);
+  } finally { S.busyEvents = false; }
+}
+
+/* ── Runs strip ──────────────────────────────────────── */
+const ACTIVE_STATES = ['discovered','authorized','prepared','reproducing','planned','executing','validating','challenging','repairing','ready_for_review','approved'];
+const BAD_STATES = ['blocked','needs_authorization','failed'];
+
+function runMatchesFilter(run, f) {
+  if (f === 'all') return true;
+  if (f === 'active') return ACTIVE_STATES.includes(run.state);
+  if (f === 'blocked') return BAD_STATES.includes(run.state) || run.state === 'expired' || run.state === 'cancelled';
+  return run.state === f;
+}
+
+function renderRuns() {
+  const f = $('run-filter').value;
+  const runs = S.runs.filter(r => runMatchesFilter(r, f));
+  if (!runs.length) {
+    $('runs-strip').innerHTML = '<div class="empty-note">No runs' + (f !== 'all' ? ' in this state' : '') + '. Start one with <b>contribai contribute &lt;repo-url&gt; --issue N</b>.</div>';
+    return;
+  }
+  $('runs-strip').innerHTML = runs.map(r => {
+    const active = ACTIVE_STATES.includes(r.state) && r.state !== 'approved';
+    return '<button class="run-card' + (S.selected === r.run_id ? ' sel' : '') + (active ? ' active' : '') + '" data-run="' + esc(r.run_id) + '">' +
+      '<div class="repo">' + esc(r.repository) + (r.issue ? ' <span style="color:var(--cyan)">#' + r.issue + '</span>' : '') + '</div>' +
+      '<div class="sub"><span class="badge st-' + esc(r.state) + '">' + esc(r.state.replace(/_/g, ' ')) + '</span><span>' + ago(r.updated_at) + '</span></div>' +
+      '</button>';
+  }).join('');
+  for (const el of $('runs-strip').querySelectorAll('.run-card')) {
+    el.addEventListener('click', () => selectRun(el.dataset.run));
+  }
+}
+
+async function pollRuns() {
+  if (S.busyRuns) return;
+  S.busyRuns = true;
+  try {
+    const d = await api('/api/live/runs?limit=50');
+    setConn(true);
+    setCapability(!!d.submit_enabled);
+    S.runs = d.runs || [];
+    if (!S.selected && S.runs.length) {
+      const pick =
+        S.runs.find(r => r.state === 'ready_for_review') ||
+        S.runs.find(r => r.state === 'approved') ||
+        S.runs.find(r => ACTIVE_STATES.includes(r.state)) ||
+        S.runs[0];
+      selectRun(pick.run_id);
+    }
+    renderRuns();
+    renderHeroIfEmpty();
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) { setConn(true); }
+    else setConn(false);
+  } finally { S.busyRuns = false; }
+}
+
+function renderHeroIfEmpty() {
+  if (S.runs.length || S.events.length) return;
+  if ($('hero')) return;
+  $('detail').innerHTML =
+    '<div class="panel hero" id="hero">' +
+    '<div class="radar"></div>' +
+    '<h2>SCANNING FOR CONTRIBUTIONS</h2>' +
+    '<p>This monitor shows every hunt round, discovered repository, lifecycle step, validation result, challenger review and draft PR — live from the shared run database. Nothing has run yet. Launch a pipeline in another terminal:</p>' +
+    '<div class="cmds">' +
+    '<code>contribai hunt --dry-run <span># multi-round discovery, no writes</span></code>' +
+    '<code>contribai contribute https://github.com/OWNER/REPO --issue 123 --dry-run <span># full v7 lifecycle up to evidence</span></code>' +
+    '<code>contribai web-server --port 8787 --allow-submit <span># arm draft-PR submission from this page</span></code>' +
+    '</div></div>';
+}
+
+/* ── Run detail ──────────────────────────────────────── */
+const STEPS = ['discovered','authorized','prepared','reproducing','planned','executing','validating','challenging','ready_for_review','approved','submitted'];
+
+async function selectRun(runId) {
+  S.selected = runId;
+  S.reviewAck = false; S.ackFingerprint = null;
+  renderRuns();
+  await refreshDetail();
+}
+
+async function refreshDetail() {
+  if (!S.selected || S.busyDetail) return;
+  S.busyDetail = true;
+  const prevScroll = document.querySelector('.diff-pre') ? document.querySelector('.diff-pre').scrollTop : 0;
+  try {
+    const d = await api('/api/live/runs/' + encodeURIComponent(S.selected));
+    if (S.selected !== d.run.run_id) return;
+    S.detail = d;
+    if (S.ackFingerprint && S.ackFingerprint !== d.run.candidate_fingerprint) { S.reviewAck = false; S.ackFingerprint = null; }
+    renderDetail();
+    const pre = document.querySelector('.diff-pre');
+    if (pre && S.tab === 'diff') pre.scrollTop = prevScroll;
+  } catch (err) {
+    if (err.status === 404) { $('detail').innerHTML = '<div class="panel"><div class="empty-note">Run not found.</div></div>'; }
+  } finally { S.busyDetail = false; }
+}
+
+function stepperHtml(run) {
+  const dead = BAD_STATES.includes(run.state) || run.state === 'expired' || run.state === 'cancelled';
+  let reached = STEPS.indexOf(run.state);
+  if (run.state === 'repairing') reached = STEPS.indexOf('validating');
+  if (dead) {
+    // Mark progress from the last forward event before the terminal exit.
+    const evs = (S.detail && S.detail.events) || [];
+    reached = 0;
+    for (const ev of evs) { const i = STEPS.indexOf(ev.state_to); if (i > reached) reached = i; }
+  }
+  return '<div class="stepper">' + STEPS.map((s, i) => {
+    let cls = '';
+    if (dead && i === reached) cls = 'dead';
+    else if (i < reached || (run.state === 'submitted' && i <= reached)) cls = 'done';
+    else if (i === reached && !dead) cls = run.state === 'submitted' ? 'done' : 'now';
+    if (run.state === 'submitted') cls = 'done';
+    return '<div class="step ' + cls + '"><div class="node"></div><div class="lbl">' + s.replace(/_/g, ' ') + '</div></div>';
+  }).join('') + '</div>' +
+  (run.repair_iterations > 0 ? '<div class="repair-note">↻ repair loop ×' + run.repair_iterations + '</div>' : '');
+}
+
+function bannerHtml(run) {
+  const out = [];
+  if (BAD_STATES.includes(run.state)) {
+    out.push('<div class="banner bad"><b>' + esc(run.state.replace(/_/g, ' ').toUpperCase()) + '</b> — ' + esc(run.terminal_reason || 'no reason recorded') + '</div>');
+  } else if (run.state === 'expired') {
+    out.push('<div class="banner warn"><b>EXPIRED</b> — ' + esc(run.terminal_reason || 'permit/run TTL elapsed') + '</div>');
+  } else if (run.state === 'cancelled') {
+    out.push('<div class="banner warn"><b>CANCELLED</b> — ' + esc(run.terminal_reason || 'operator decision') + '</div>');
+  } else if (run.state === 'ready_for_review') {
+    out.push('<div class="banner review"><b>AWAITING HUMAN REVIEW</b> — inspect the exact diff, tests and challenger findings below, then approve or reject.</div>');
+  } else if (run.state === 'approved') {
+    out.push('<div class="banner ok"><b>APPROVED</b> — reviewed fingerprint bound. ' + (S.submitEnabled ? 'Open the draft PR when ready.' : 'Submission is disabled on this server (no --allow-submit).') + '</div>');
+  } else if (run.state === 'submitted' && run.draft_pr_url) {
+    out.push('<div class="banner ok"><b>DRAFT PR OPEN</b> — <a href="' + esc(run.draft_pr_url) + '" target="_blank" rel="noopener">#' + run.draft_pr_number + ' ↗</a> (draft only; ContribAI never merges)</div>');
+  }
+  const TERMINAL = ['submitted','blocked','needs_authorization','failed','expired','cancelled'];
+  if (!TERMINAL.includes(run.state) && new Date(run.expires_at).getTime() < Date.now()) {
+    out.push('<div class="banner warn"><b>TTL ELAPSED</b> — this run can no longer advance; its permit window has closed.</div>');
+  }
+  return out.join('');
+}
+
+function consentText(src) {
+  if (!src) return 'none';
+  if (src.kind === 'repository_manifest') return 'manifest: ' + src.path;
+  if (src.kind === 'maintainer_label') return 'label: ' + src.label + ' on #' + src.issue;
+  return JSON.stringify(src);
+}
+
+function metaHtml(d) {
+  const run = d.run;
+  const cells = [
+    ['base revision', shortSha(run.base_sha), ''],
+    ['permit', run.permit_id ? run.permit_id.slice(0, 16) + '…' : 'not issued', run.permit_id ? 'good' : 'warn'],
+    ['consent', consentText(run.consent_source), run.consent_source ? 'good' : 'warn'],
+    ['candidate fp', run.candidate_fingerprint ? run.candidate_fingerprint.slice(0, 16) + '…' : '—', ''],
+    ['reproduction', run.reproduction || 'not run', run.reproduction === 'reproduced' ? 'good' : ''],
+    ['challenger', run.challenge_summary || 'not run', ''],
+    ['solver model', run.solver_model || '—', ''],
+    ['run TTL', countdown(run.expires_at), new Date(run.expires_at).getTime() < Date.now() ? 'bad' : ''],
+  ];
+  if (d.permit && d.permit.expires_at) cells.push(['permit expires', countdown(d.permit.expires_at), '']);
+  return '<div class="meta-grid">' + cells.map(([k, v, cls]) =>
+    '<div class="meta-cell"><div class="k">' + k + '</div><div class="v ' + cls + '">' + esc(v) + '</div></div>').join('') + '</div>';
+}
+
+function mechText(m) {
+  if (!m) return '—';
+  if (m.kind === 'command') return '$ ' + (m.argv || []).join(' ');
+  if (m.kind === 'static') return 'rule: ' + m.rule;
+  if (m.kind === 'not_run') return 'not run: ' + m.reason;
+  return JSON.stringify(m);
+}
+
+function testsTab(d) {
+  const checks = (d.validation && d.validation.checks) || [];
+  const repro = d.reproduction;
+  let html = '';
+  if (repro) {
+    const cls = repro.reproduced ? 'good' : 'warn';
+    html += '<div class="kv-list" style="margin-bottom:12px;">' +
+      '<div class="row"><span class="k">reproduction</span><span class="v ' + cls + '">' + (repro.attempted ? (repro.reproduced ? 'reproduced at base' : 'attempted — not reproduced') : 'not attempted') + '</span></div>' +
+      '<div class="row"><span class="k">mechanism</span><span class="v">' + esc(repro.mechanism || '—') + '</span></div>' +
+      (repro.commands && repro.commands.length ? '<div class="row"><span class="k">commands</span><span class="v">' + repro.commands.map(c => esc(c.join(' '))).join('<br>') + '</span></div>' : '') +
+      (repro.candidate ? '<div class="row"><span class="k">on candidate</span><span class="v ' + (repro.candidate.resolved ? 'good' : 'bad') + '">' + (repro.candidate.resolved ? 'behavior resolved ✓' : 'still present ✗') + '</span></div>' : '') +
+      '</div>';
+  }
+  if (!checks.length) return html + '<div class="empty-note">Validation graph not produced yet.</div>';
+  html += '<table class="checks"><thead><tr><th>check</th><th>mechanism</th><th>result</th><th>exit</th></tr></thead><tbody>' +
+    checks.map(c => {
+      const res = c.result;
+      const out = c.output_excerpt
+        ? '<details class="output"><summary>output</summary><pre>' + esc(c.output_excerpt) + '</pre></details>'
+        : (c.skip_reason ? '<div class="mechanism">skip: ' + esc(c.skip_reason) + '</div>' : '');
+      return '<tr><td><span style="font-family:var(--mono)">' + esc(c.name) + '</span>' + (c.required ? '<span class="req-tag">required</span>' : '') +
+        '<div class="mechanism">' + esc(c.summary || '') + '</div>' + out + '</td>' +
+        '<td class="mechanism">' + esc(mechText(c.mechanism)) + '</td>' +
+        '<td class="res-' + esc(res) + '" style="font-family:var(--mono)">' + esc(res) + '</td>' +
+        '<td class="mechanism">' + (c.exit_status != null ? c.exit_status : '—') + '</td></tr>';
+    }).join('') + '</tbody></table>';
+  return html;
+}
+
+function reviewTab(d) {
+  const ch = d.challenge;
+  const capsule = d.capsule;
+  let html = '';
+  if (!ch && !capsule) return '<div class="empty-note">No challenger report or evidence capsule yet.</div>';
+  if (ch) {
+    html += '<div class="kv-list" style="margin-bottom:10px;"><div class="row"><span class="k">challenger</span><span class="v ' + (ch.completed ? 'good' : 'bad') + '">' +
+      (ch.completed ? 'ran to completion' : 'DID NOT RUN — not a clean bill') + ' (' + esc(ch.challenger_model || '?') + ')</span></div></div>';
+    if (!ch.findings.length) html += '<div class="empty-note">No adversarial findings.</div>';
+    html += ch.findings.map(f =>
+      '<div class="finding sev-' + esc(f.severity) + (f.resolved ? ' resolved' : '') + '">' +
+      '<div class="head"><span class="badge st-' + (f.severity === 'critical' || f.severity === 'high' ? 'blocked' : 'challenging') + '">' + esc(f.severity) + '</span>' +
+      '<span class="mechanism">' + esc(f.category) + '</span>' +
+      (f.file_path ? '<span class="path">' + esc(f.file_path) + '</span>' : '') +
+      (f.resolved ? '<span class="badge st-approved">resolved</span>' : '') + '</div>' +
+      '<div class="summary">' + esc(f.summary) + '</div></div>').join('');
+  }
+  if (capsule) {
+    html += '<div style="margin-top:14px;font-family:var(--mono);font-size:11px;color:var(--faint);letter-spacing:.12em;">EVIDENCE CAPSULE · verdict: <span class="res-' + (capsule.validation_verdict === 'pass' ? 'pass' : 'fail') + '">' + esc(capsule.validation_verdict) + '</span></div>';
+    html += '<table class="checks" style="margin-top:6px;"><tbody>' + (capsule.checks || []).map(c =>
+      '<tr><td class="' + (c.passed ? 'res-pass' : 'res-fail') + '" style="font-family:var(--mono);width:52px;">' + (c.passed ? 'pass' : 'FAIL') + '</td>' +
+      '<td style="font-family:var(--mono)">' + esc(c.name) + '<div class="mechanism">' + esc(c.details || '') + '</div></td></tr>').join('') + '</tbody></table>';
+    if (capsule.review_surface_lines && capsule.review_surface_lines.length) {
+      html += '<div style="margin-top:12px;" class="surface-lines">' + capsule.review_surface_lines.map(esc).join('\n') + '</div>';
+    }
+  }
+  return html;
+}
+
+function diffTab(d) {
+  if (!d.diff || !d.diff.text) return '<div class="empty-note">No candidate produced yet.</div>';
+  const lines = d.diff.text.split('\n').map(line => {
+    let cls = 'ctx';
+    if (line.startsWith('+++') || line.startsWith('---')) cls = 'fhead';
+    else if (line.startsWith('@@')) cls = 'hunk';
+    else if (line.startsWith('+')) cls = 'add';
+    else if (line.startsWith('-')) cls = 'del';
+    return '<span class="dl ' + cls + '">' + esc(line) + '</span>';
+  }).join('');
+  const warn = d.diff.truncated ? '<div class="banner warn" style="margin:0 0 10px;"><b>TRUNCATED</b> — this diff does not cover the full candidate. Approval from this page is blocked; review in the CLI.</div>' : '';
+  const files = d.contribution && d.contribution.files
+    ? '<div class="mechanism" style="margin-bottom:8px;">' + d.contribution.files.map(f => esc(f.path) + (f.is_new_file ? ' (new)' : '') + ' · ' + f.bytes + 'B').join(' &nbsp;│&nbsp; ') + '</div>' : '';
+  return warn + files + '<div class="diff-pre">' + lines + '</div>';
+}
+
+function overviewTab(d) {
+  const spec = d.task_spec;
+  const c = d.contribution;
+  let html = '<div class="kv-list">';
+  if (c) {
+    html += '<div class="row"><span class="k">candidate title</span><span class="v">' + esc(c.title) + '</span></div>' +
+      '<div class="row"><span class="k">type</span><span class="v">' + esc(c.contribution_type) + '</span></div>' +
+      '<div class="row"><span class="k">commit</span><span class="v">' + esc(c.commit_message) + '</span></div>' +
+      '<div class="row"><span class="k">description</span><span class="v" style="white-space:pre-wrap;">' + esc(c.description) + '</span></div>';
+  }
+  if (spec) {
+    html += '<div class="row"><span class="k">task</span><span class="v">' + esc(spec.title || '') + '</span></div>';
+    if (spec.requirements && spec.requirements.length) {
+      html += '<div class="row"><span class="k">requirements</span><span class="v">' + spec.requirements.map(r => '• ' + esc(r.text || JSON.stringify(r))).join('<br>') + '</span></div>';
+    }
+  }
+  if (d.materialization) {
+    html += '<div class="row"><span class="k">workspace</span><span class="v">' + esc(d.materialization.strategy) + ' · ' + d.materialization.materialized_files + ' files' +
+      (d.materialization.truncated ? ' · <span class="res-fail">truncated snapshot</span>' : '') +
+      (d.materialization.gaps && d.materialization.gaps.length ? ' · <span class="res-fail">' + d.materialization.gaps.length + ' gaps</span>' : '') + '</span></div>';
+  }
+  const evs = d.events || [];
+  if (evs.length) {
+    html += '<div class="row"><span class="k">lifecycle log</span><span class="v" style="font-size:11.5px;">' + evs.map(ev =>
+      '<div>' + ago(ev.recorded_at) + ' — <span class="badge st-' + esc(ev.state_to) + '">' + esc(ev.state_from) + ' → ' + esc(ev.state_to) + '</span> ' + esc(ev.detail || '') + '</div>').join('') + '</span></div>';
+  }
+  html += '</div>';
+  if (!c && !spec && !evs.length) html = '<div class="empty-note">Run just created — no artifacts yet.</div>';
+  return html;
+}
+
+function actionsHtml(d) {
+  const run = d.run;
+  if (run.state === 'ready_for_review') {
+    const fp = run.candidate_fingerprint || '';
+    const truncated = d.diff && d.diff.truncated;
+    return '<div class="actions">' +
+      '<label class="ack"><input type="checkbox" id="ack-box"' + (S.reviewAck ? ' checked' : '') + (truncated ? ' disabled' : '') + '>' +
+      '<span>I have reviewed the exact diff, tests and challenger findings above for candidate <span class="fp">' + esc(fp.slice(0, 24)) + '…</span></span></label>' +
+      '<button class="btn btn-approve" id="btn-approve"' + (S.reviewAck && !truncated ? '' : ' disabled') + '>✓ Approve candidate</button>' +
+      '<button class="btn btn-reject" id="btn-reject">✗ Reject</button>' +
+      (truncated ? '<span class="action-note">diff truncated — approval requires CLI review</span>' : '') +
+      '</div>';
+  }
+  if (run.state === 'approved') {
+    if (S.submitEnabled) {
+      return '<div class="actions"><button class="btn btn-submit" id="btn-submit">↗ Open draft PR on ' + esc(run.repository) + '</button>' +
+        '<span class="action-note">draft only · targets the default branch · never merged automatically</span></div>';
+    }
+    return '<div class="actions"><button class="btn btn-submit" id="btn-submit" disabled>↗ Open draft PR</button>' +
+      '<span class="action-note">server started without --allow-submit — submission disabled</span></div>';
+  }
+  if (run.state === 'submitted' && run.draft_pr_url) {
+    return '<div class="actions"><a class="btn btn-submit" style="text-decoration:none;" href="' + esc(run.draft_pr_url) + '" target="_blank" rel="noopener">View draft PR #' + run.draft_pr_number + ' ↗</a></div>';
+  }
+  return '';
+}
+
+function renderDetail() {
+  const d = S.detail;
+  if (!d) return;
+  const run = d.run;
+  const checks = (d.validation && d.validation.checks) || [];
+  const findings = (d.challenge && d.challenge.findings) || [];
+  const tabs = [
+    ['overview', 'Overview', ''],
+    ['tests', 'Tests', checks.length ? String(checks.length) : ''],
+    ['review', 'Review', findings.length ? String(findings.length) : ''],
+    ['diff', 'Diff', d.diff && d.diff.files ? String(d.diff.files.length) : ''],
+  ];
+  const body = S.tab === 'overview' ? overviewTab(d) : S.tab === 'tests' ? testsTab(d) : S.tab === 'review' ? reviewTab(d) : diffTab(d);
+  $('detail').innerHTML =
+    '<div class="panel">' +
+    '<div class="detail-head"><h2>' + esc(run.repository) + (run.issue ? ' <span class="issue">#' + run.issue + '</span>' : '') + '</h2>' +
+    '<span class="badge st-' + esc(run.state) + '">' + esc(run.state.replace(/_/g, ' ')) + '</span>' +
+    '<span class="rid">' + esc(run.run_id) + '</span></div>' +
+    stepperHtml(run) +
+    bannerHtml(run) +
+    metaHtml(d) +
+    '<div class="tabs">' + tabs.map(([id, lbl, count]) =>
+      '<button class="tab' + (S.tab === id ? ' on' : '') + '" data-tab="' + id + '">' + lbl + (count ? '<span class="count">' + count + '</span>' : '') + '</button>').join('') + '</div>' +
+    '<div class="tab-body">' + body + '</div>' +
+    actionsHtml(d) +
+    '</div>';
+  for (const el of $('detail').querySelectorAll('.tab')) {
+    el.addEventListener('click', () => { S.tab = el.dataset.tab; renderDetail(); });
+  }
+  const ack = $('ack-box');
+  if (ack) ack.addEventListener('change', () => {
+    S.reviewAck = ack.checked; S.ackFingerprint = run.candidate_fingerprint;
+    const btn = $('btn-approve'); if (btn) btn.disabled = !ack.checked;
+  });
+  const approve = $('btn-approve');
+  if (approve) approve.addEventListener('click', doApprove);
+  const reject = $('btn-reject');
+  if (reject) reject.addEventListener('click', doReject);
+  const submit = $('btn-submit');
+  if (submit) submit.addEventListener('click', doSubmit);
+}
+
+/* ── Mutations ───────────────────────────────────────── */
+async function doApprove() {
+  const run = S.detail.run;
+  try {
+    $('btn-approve').disabled = true;
+    await api('/api/live/runs/' + encodeURIComponent(run.run_id) + '/review', {
+      method: 'POST',
+      body: JSON.stringify({ decision: 'approve', fingerprint: run.candidate_fingerprint }),
+    });
+    toast('Candidate approved — review fingerprint bound.');
+    S.reviewAck = false;
+    await Promise.all([pollRuns(), refreshDetail()]);
+  } catch (err) {
+    toast('Approve failed: ' + err.message, true);
+    await refreshDetail();
+  }
+}
+
+function doReject() {
+  const run = S.detail.run;
+  openModal({
+    title: 'Reject candidate?',
+    html: '<div class="kv-list"><div class="row"><span class="k">run</span><span class="v">' + esc(run.run_id) + '</span></div>' +
+      '<div class="row"><span class="k">repo</span><span class="v">' + esc(run.repository) + '</span></div></div>' +
+      '<p style="margin-top:10px;">The run will be cancelled. No external write happens.</p>',
+    confirmText: 'Reject', danger: true,
+    onConfirm: async () => {
+      try {
+        await api('/api/live/runs/' + encodeURIComponent(run.run_id) + '/review', {
+          method: 'POST', body: JSON.stringify({ decision: 'reject' }),
+        });
+        toast('Candidate rejected — run cancelled.');
+        await Promise.all([pollRuns(), refreshDetail()]);
+      } catch (err) { toast('Reject failed: ' + err.message, true); }
+    },
+  });
+}
+
+function doSubmit() {
+  const d = S.detail; const run = d.run;
+  const title = (d.contribution && d.contribution.title) || run.run_id;
+  openModal({
+    title: 'Open draft pull request?',
+    html: '<div class="kv-list">' +
+      '<div class="row"><span class="k">upstream repo</span><span class="v">' + esc(run.repository) + '</span></div>' +
+      '<div class="row"><span class="k">PR title</span><span class="v">' + esc(title) + '</span></div>' +
+      '<div class="row"><span class="k">base revision</span><span class="v">' + esc(run.base_sha) + '</span></div>' +
+      '<div class="row"><span class="k">candidate fp</span><span class="v">' + esc(run.candidate_fingerprint || '') + '</span></div>' +
+      '<div class="row"><span class="k">mode</span><span class="v">DRAFT — never merged or CLA-signed by ContribAI</span></div></div>' +
+      '<p style="margin-top:10px;">Evidence, permit expiry and maintainer consent are re-validated live before any write. A stale or revoked consent fails closed.</p>',
+    confirmText: 'Open draft PR', danger: false,
+    onConfirm: async () => {
+      try {
+        const res = await api('/api/live/runs/' + encodeURIComponent(run.run_id) + '/submit', { method: 'POST' });
+        const url = res.run && res.run.draft_pr_url;
+        toast('Draft PR created' + (url ? ': <a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url) + '</a>' : ''), false, true);
+        await Promise.all([pollRuns(), refreshDetail()]);
+      } catch (err) { toast('Submission failed closed: ' + err.message, true); await refreshDetail(); }
+    },
+  });
+}
+
+/* ── Modal ───────────────────────────────────────────── */
+let modalConfirm = null;
+function openModal({ title, html, confirmText, danger, onConfirm }) {
+  $('modal-title').textContent = title;
+  $('modal-body').innerHTML = html;
+  const btn = $('modal-confirm');
+  btn.textContent = confirmText;
+  btn.className = 'btn ' + (danger ? 'btn-reject' : 'btn-submit');
+  modalConfirm = onConfirm;
+  $('modal-back').classList.add('open');
+}
+function closeModal() { $('modal-back').classList.remove('open'); modalConfirm = null; }
+$('modal-cancel').addEventListener('click', closeModal);
+$('modal-back').addEventListener('click', (e) => { if (e.target === $('modal-back')) closeModal(); });
+$('modal-confirm').addEventListener('click', async () => {
+  const fn = modalConfirm; closeModal();
+  if (fn) { $('modal-confirm').disabled = true; try { await fn(); } finally { $('modal-confirm').disabled = false; } }
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+/* ── Controls ────────────────────────────────────────── */
+$('feed-pause').addEventListener('click', () => {
+  S.feedPaused = !S.feedPaused;
+  $('feed-pause').textContent = S.feedPaused ? 'resume' : 'pause';
+  $('feed-pause').classList.toggle('on', S.feedPaused);
+});
+for (const el of $('feed-chips').querySelectorAll('.chip')) {
+  el.addEventListener('click', () => {
+    S.feedFilter = el.dataset.f;
+    for (const c of $('feed-chips').querySelectorAll('.chip')) c.classList.toggle('on', c === el);
+    renderFeed();
+  });
+}
+$('hunt-search').addEventListener('input', renderHuntBoard);
+$('run-filter').addEventListener('change', renderRuns);
+$('poll-rate').addEventListener('change', () => { S.pollMs = parseInt($('poll-rate').value, 10); restartTimers(); });
+
+/* ── Timers ──────────────────────────────────────────── */
+let tEvents = null, tRuns = null, tDetail = null;
+function restartTimers() {
+  clearInterval(tEvents); clearInterval(tRuns); clearInterval(tDetail);
+  tEvents = setInterval(pollEvents, S.pollMs);
+  tRuns = setInterval(pollRuns, Math.max(2000, S.pollMs));
+  tDetail = setInterval(refreshDetail, Math.max(3000, S.pollMs * 2));
+}
+
+async function init() {
+  try {
+    const h = await api('/api/health');
+    $('ver-pill').textContent = 'v' + h.version;
+  } catch (_) {}
+  await Promise.all([pollEvents(), pollRuns()]);
+  renderHeroIfEmpty();
+  restartTimers();
+}
+init();
+</script>
+</body>
+</html>

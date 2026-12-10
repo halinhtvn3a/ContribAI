@@ -308,8 +308,22 @@ The Python implementation under `python/` is legacy reference code. Rust under
 | `patrol` | Read review state | `--respond` |
 | `admissions [--json]` | Verify and inspect local admission decisions | None |
 | `mcp-server` | Advertise read-only tools | `--allow-writes` (never PR creation or CLA signing) |
+| `web-server` | Dashboard plus live hunt monitor at `/live` (read-only) | `--allow-submit` (draft PRs from human-approved runs only) |
 
 Run `contribai <command> --help` for the complete interface.
+
+### Live hunt monitor
+
+`contribai web-server --port 8787` serves `/live`, a near-real-time monitor over the shared run
+database: hunt rounds and discovered repositories, per-repo skip reasons, the v7 run lifecycle
+stepper (discovered → … → submitted), validation/test results, challenger findings, blocked
+reasons, and draft-PR state. It reads the same SQLite memory and run artifacts the CLI writes, so
+a hunt or contribute run in another terminal appears live.
+
+Submission from the page is disabled by default. Starting the server with `--allow-submit` arms a
+single capability: opening a draft PR for a run a human approved on the page. Approval binds the
+exact candidate fingerprint shown; a changed candidate, truncated diff, expired permit, or revoked
+consent fails closed at the write boundary, exactly as in the CLI path.
 
 ## Architecture
 

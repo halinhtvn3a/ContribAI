@@ -36,6 +36,9 @@ pub struct ConversationMessage {
     pub file_path: Option<String>,
 }
 
+/// Bounded retention for the live dashboard event feed.
+const LIVE_EVENTS_RETAINED: i64 = 5000;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS analyzed_repos (
     full_name   TEXT PRIMARY KEY,
@@ -191,6 +194,12 @@ CREATE TABLE IF NOT EXISTS run_events (
     state_to    TEXT NOT NULL,
     event       TEXT NOT NULL,
     detail      TEXT DEFAULT '',
+    recorded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS live_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload     TEXT NOT NULL,
     recorded_at TEXT NOT NULL
 );
 
@@ -858,6 +867,88 @@ impl Memory {
         Ok(events)
     }
 
+    // ── Live event feed ────────────────────────────────────────────────────
+
+    /// Persist one pipeline event for the cross-process live dashboard feed.
+    ///
+    /// The web server runs in a separate process from `hunt`/`run`, so the
+    /// in-process [`crate::core::events::EventBus`] alone cannot reach it.
+    /// Events are appended here and read back with an id cursor.
+    pub fn record_live_event(&self, event: &crate::core::events::Event) -> Result<()> {
+        let payload = serde_json::to_string(event)
+            .map_err(|e| ContribError::Database(format!("live event encode: {e}")))?;
+        let db = self.lock_db()?;
+        db.execute(
+            "INSERT INTO live_events (payload, recorded_at) VALUES (?1, ?2)",
+            params![payload, event.timestamp.to_rfc3339()],
+        )
+        .map_err(|e| ContribError::Database(format!("live event insert: {e}")))?;
+        db.execute(
+            "DELETE FROM live_events WHERE id <= (SELECT MAX(id) - ?1 FROM live_events)",
+            params![LIVE_EVENTS_RETAINED],
+        )
+        .map_err(|e| ContribError::Database(format!("live event prune: {e}")))?;
+        Ok(())
+    }
+
+    /// Read live events newer than `after_id`, oldest first, with their ids.
+    pub fn get_live_events_after(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, crate::core::events::Event)>> {
+        let db = self.lock_db()?;
+        let mut stmt = db
+            .prepare("SELECT id, payload FROM live_events WHERE id > ?1 ORDER BY id ASC LIMIT ?2")
+            .map_err(|e| ContribError::Database(format!("live events query: {e}")))?;
+        let rows = stmt
+            .query_map(params![after_id, limit.clamp(1, 1000) as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| ContribError::Database(format!("live events map: {e}")))?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (id, payload) =
+                row.map_err(|e| ContribError::Database(format!("live event row: {e}")))?;
+            if let Ok(event) = serde_json::from_str::<crate::core::events::Event>(&payload) {
+                events.push((id, event));
+            }
+        }
+        Ok(events)
+    }
+
+    /// Spawn a background task that mirrors every bus event into the database.
+    ///
+    /// Opens its own connection so the writer never contends with the
+    /// pipeline's `Memory` handle. Failures are logged, never fatal.
+    pub fn spawn_event_db_logger(
+        db_path: &Path,
+        bus: &crate::core::events::EventBus,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut rx = bus.subscribe();
+        let path = db_path.to_path_buf();
+        tokio::spawn(async move {
+            let memory = match Memory::open(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Live event logger could not open database");
+                    return;
+                }
+            };
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        if let Err(e) = memory.record_live_event(&event) {
+                            tracing::warn!(error = %e, "Live event persistence failed");
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
     fn load_run_in(db: &Connection, run_id: &str) -> Result<Option<ContributionRun>> {
         db.query_row(
             "SELECT run_id, repository, issue, base_sha, permit_id, consent_source,
@@ -1344,11 +1435,7 @@ impl Memory {
             .optional()
             .map_err(|e| ContribError::Config(format!("DB error: {}", e)))?;
 
-        if locked.as_deref() == Some("1") {
-            return Ok(false);
-        }
-
-        Ok(true)
+        Ok(locked.as_deref() != Some("1"))
     }
 
     /// Run dream consolidation — aggregate PR outcomes into durable repo profiles.
@@ -1760,6 +1847,49 @@ mod tests {
 
     fn test_memory() -> Memory {
         Memory::open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn live_events_roundtrip_and_cursor() {
+        use crate::core::events::{Event, EventType};
+        let mem = test_memory();
+        assert!(mem.get_live_events_after(0, 100).unwrap().is_empty());
+
+        mem.record_live_event(
+            &Event::new(EventType::HuntRoundStart, "test").with_data("round", 1i64),
+        )
+        .unwrap();
+        mem.record_live_event(
+            &Event::new(EventType::HuntRepoStart, "test").with_data("repo", "a/b"),
+        )
+        .unwrap();
+
+        let all = mem.get_live_events_after(0, 100).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].1.event_type, EventType::HuntRoundStart);
+        assert_eq!(all[1].1.data["repo"], "a/b");
+
+        let tail = mem.get_live_events_after(all[0].0, 100).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].1.event_type, EventType::HuntRepoStart);
+    }
+
+    #[test]
+    fn live_events_prune_to_retention() {
+        use crate::core::events::{Event, EventType};
+        let mem = test_memory();
+        for i in 0..(LIVE_EVENTS_RETAINED + 5) {
+            mem.record_live_event(&Event::new(EventType::AnalysisStart, "test").with_data("i", i))
+                .unwrap();
+        }
+        let all = mem.get_live_events_after(0, 1000).unwrap();
+        // Cursor reads are capped at 1000; verify retention via the newest id.
+        let newest = mem
+            .get_live_events_after(LIVE_EVENTS_RETAINED, 1000)
+            .unwrap();
+        assert_eq!(newest.len(), 5);
+        assert_eq!(all.len(), 1000);
+        assert_eq!(all[0].0, 6);
     }
 
     #[test]

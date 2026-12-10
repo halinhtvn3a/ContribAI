@@ -33,7 +33,8 @@ pub async fn run_serve(config_path: Option<&str>, host: String, port: u16) -> an
     let config = load_config(config_path)?;
     let memory = crate::cli::create_memory(&config)?;
 
-    contribai::web::run_server(memory, &config, &host, port)
+    // Remote API mode never carries the submission capability.
+    contribai::web::run_server(memory, &config, &host, port, false)
         .await
         .map_err(|e| anyhow::anyhow!("{}", e))
 }

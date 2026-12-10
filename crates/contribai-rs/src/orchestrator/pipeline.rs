@@ -707,6 +707,22 @@ impl<'a> ContribPipeline<'a> {
 
         info!(count = repos.len(), "Found candidate repositories");
 
+        self.event_bus
+            .emit(
+                Event::new(EventType::DiscoveryComplete, "pipeline.run").with_data(
+                    "repos",
+                    serde_json::json!(repos
+                        .iter()
+                        .map(|r| serde_json::json!({
+                            "full_name": r.full_name,
+                            "stars": r.stars,
+                            "language": r.language,
+                        }))
+                        .collect::<Vec<_>>()),
+                ),
+            )
+            .await;
+
         // Limit to max repos per run
         let max_repos = self.config.pipeline.max_repos_per_run;
         let repos: Vec<_> = repos.into_iter().take(max_repos).collect();
@@ -933,6 +949,24 @@ impl<'a> ContribPipeline<'a> {
                 continue;
             }
 
+            self.event_bus
+                .emit(
+                    Event::new(EventType::DiscoveryComplete, "pipeline.hunt")
+                        .with_data("round", rnd as i64)
+                        .with_data(
+                            "repos",
+                            serde_json::json!(repos
+                                .iter()
+                                .map(|r| serde_json::json!({
+                                    "full_name": r.full_name,
+                                    "stars": r.stars,
+                                    "language": r.language,
+                                }))
+                                .collect::<Vec<_>>()),
+                        ),
+                )
+                .await;
+
             // Filter to repos that merge external PRs
             let mut targets: Vec<Repository> = Vec::new();
             for repo in repos.iter().take(5) {
@@ -941,20 +975,49 @@ impl<'a> ContribPipeline<'a> {
                     .has_analyzed_since(&repo.full_name, 7)
                     .unwrap_or(false)
                 {
+                    self.event_bus
+                        .emit(
+                            Event::new(EventType::HuntRepoSkip, "pipeline.hunt")
+                                .with_data("repo", repo.full_name.as_str())
+                                .with_data("round", rnd as i64)
+                                .with_data("reason", "analyzed within the last 7 days"),
+                        )
+                        .await;
                     continue;
                 }
-                if let Ok(prs) = self
+                match self
                     .github
                     .list_pull_requests(&repo.owner, &repo.name, "closed", 10)
                     .await
                 {
-                    let merged = prs
-                        .iter()
-                        .filter(|p| p.get("merged_at").and_then(|v| v.as_str()).is_some())
-                        .count();
-                    if merged > 0 {
-                        info!(repo = %repo.full_name, merged, "✅ Merge-friendly target");
-                        targets.push(repo.clone());
+                    Ok(prs) => {
+                        let merged = prs
+                            .iter()
+                            .filter(|p| p.get("merged_at").and_then(|v| v.as_str()).is_some())
+                            .count();
+                        if merged > 0 {
+                            info!(repo = %repo.full_name, merged, "✅ Merge-friendly target");
+                            targets.push(repo.clone());
+                        } else {
+                            self.event_bus
+                                .emit(
+                                    Event::new(EventType::HuntRepoSkip, "pipeline.hunt")
+                                        .with_data("repo", repo.full_name.as_str())
+                                        .with_data("round", rnd as i64)
+                                        .with_data("reason", "no recently merged external PRs"),
+                                )
+                                .await;
+                        }
+                    }
+                    Err(_) => {
+                        self.event_bus
+                            .emit(
+                                Event::new(EventType::HuntRepoSkip, "pipeline.hunt")
+                                    .with_data("repo", repo.full_name.as_str())
+                                    .with_data("round", rnd as i64)
+                                    .with_data("reason", "PR history could not be read"),
+                            )
+                            .await;
                     }
                 }
             }
@@ -991,19 +1054,57 @@ impl<'a> ContribPipeline<'a> {
                     Ok(c) => c,
                     Err(e) => {
                         warn!(repo=%repo.full_name, err=%e, "Middleware error in hunt");
+                        self.event_bus
+                            .emit(
+                                Event::new(EventType::HuntRepoSkip, "pipeline.hunt")
+                                    .with_data("repo", repo.full_name.as_str())
+                                    .with_data("round", rnd as i64)
+                                    .with_data("reason", "middleware error"),
+                            )
+                            .await;
                         continue;
                     }
                 };
                 if ctx.should_skip {
+                    self.event_bus
+                        .emit(
+                            Event::new(EventType::HuntRepoSkip, "pipeline.hunt")
+                                .with_data("repo", repo.full_name.as_str())
+                                .with_data("round", rnd as i64)
+                                .with_data("reason", ctx.skip_reason.as_str()),
+                        )
+                        .await;
                     if ctx.rate_limited {
                         break;
                     }
                     continue;
                 }
 
+                self.event_bus
+                    .emit(
+                        Event::new(EventType::HuntRepoStart, "pipeline.hunt")
+                            .with_data("repo", repo.full_name.as_str())
+                            .with_data("round", rnd as i64)
+                            .with_data("dry_run", dry_run),
+                    )
+                    .await;
+
                 let rr = self
                     .hunt_process_repo(repo, mode, dry_run, remaining, &ctx)
                     .await;
+
+                self.event_bus
+                    .emit(
+                        Event::new(EventType::HuntRepoComplete, "pipeline.hunt")
+                            .with_data("repo", repo.full_name.as_str())
+                            .with_data("round", rnd as i64)
+                            .with_data("findings", rr.findings_total as i64)
+                            .with_data("contributions", rr.contributions_generated as i64)
+                            .with_data("prs", rr.prs_created as i64)
+                            .with_data("blocked", rr.submissions_blocked as i64),
+                    )
+                    .await;
+
                 total.repos_analyzed += rr.repos_analyzed;
                 total.findings_total += rr.findings_total;
                 total.contributions_generated += rr.contributions_generated;
@@ -1038,6 +1139,16 @@ impl<'a> ContribPipeline<'a> {
                     Err(e) => debug!("Issue-first hunt failed: {}", e),
                 }
             }
+
+            self.event_bus
+                .emit(
+                    Event::new(EventType::HuntRoundComplete, "pipeline.hunt")
+                        .with_data("round", rnd as i64)
+                        .with_data("total", rounds as i64)
+                        .with_data("repos", total.repos_analyzed as i64)
+                        .with_data("prs", total.prs_created as i64),
+                )
+                .await;
 
             if rnd < rounds {
                 info!(secs = delay_sec, "⏳ Waiting before next round...");

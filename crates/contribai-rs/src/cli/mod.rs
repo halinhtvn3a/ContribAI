@@ -267,6 +267,12 @@ enum Commands {
         /// Port to listen on (default: 5000)
         #[arg(short, long, default_value = "5000")]
         port: u16,
+
+        /// Grant the dashboard capability to submit approved runs as draft PRs.
+        /// Off by default; submission still requires human approval and all
+        /// evidence/consent checks.
+        #[arg(long)]
+        allow_submit: bool,
     },
 
     /// Start the pipeline server (remote API mode)
@@ -732,8 +738,18 @@ impl Cli {
                 commands::demo::run_demo(json, manifest.as_deref())
             }
             #[cfg(feature = "web")]
-            Commands::WebServer { host, port } => {
-                commands::web_server::run_web_server(self.config.as_deref(), host, port).await
+            Commands::WebServer {
+                host,
+                port,
+                allow_submit,
+            } => {
+                commands::web_server::run_web_server(
+                    self.config.as_deref(),
+                    host,
+                    port,
+                    allow_submit,
+                )
+                .await
             }
             Commands::Serve { host, port } => {
                 commands::serve::run_serve(self.config.as_deref(), host, port).await
@@ -934,6 +950,7 @@ fn run_interactive_menu() -> anyhow::Result<Commands> {
         14 => Commands::WebServer {
             host: "127.0.0.1".into(),
             port: 8787,
+            allow_submit: false,
         },
         15 => Commands::SystemStatus,
         16 => Commands::NotifyTest,

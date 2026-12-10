@@ -92,7 +92,7 @@ fn fixture_tarball(files: &[(String, String)], size_overrides: &[(&str, i64)]) -
             let target = *size as usize;
             if target > data.len() {
                 let padding = target - data.len();
-                let mut pad = format!("\n# ").into_bytes();
+                let mut pad = b"\n# ".to_vec();
                 pad.resize(padding, b'x');
                 data.extend_from_slice(&pad);
             }

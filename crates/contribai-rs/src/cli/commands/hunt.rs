@@ -51,6 +51,10 @@ pub async fn run_hunt(
         .join("events.jsonl");
     let _log_handle =
         contribai::core::events::FileEventLogger::new(&log_path).spawn_logger(&event_bus);
+    let _db_log_handle = contribai::orchestrator::memory::Memory::spawn_event_db_logger(
+        &config.storage.resolved_db_path(),
+        &event_bus,
+    );
 
     let mut pipeline = contribai::orchestrator::pipeline::ContribPipeline::new(
         &config,

@@ -29,6 +29,8 @@ use crate::core::admission::AdmissionAuditDecision;
 use crate::core::config::ContribAIConfig;
 use crate::orchestrator::memory::Memory;
 
+pub mod live;
+
 // ── Shared state ─────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -39,6 +41,11 @@ pub struct AppState {
     pub api_keys: Vec<String>,
     /// HMAC-SHA256 shared secret for GitHub webhook verification.
     pub webhook_secret: Option<String>,
+    /// Root directory holding v7 run artifacts (workspaces, evidence).
+    pub runs_root: std::path::PathBuf,
+    /// GitHub client for draft-PR submission — `Some` only when the operator
+    /// granted the explicit `--allow-submit` capability at startup.
+    pub submit_github: Option<Arc<crate::github::client::GitHubClient>>,
 }
 
 // ── Auth helpers ──────────────────────────────────────────────────────────────
@@ -555,6 +562,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/prs", get(get_prs))
         .route("/api/runs", get(get_runs))
         .route("/metrics", get(get_metrics))
+        // Live hunt-progress page and its API (loopback/API-key policy).
+        .route("/live", get(live::live_page))
+        .route("/api/live/events", get(live::live_events))
+        .route("/api/live/runs", get(live::live_runs))
+        .route("/api/live/runs/{run_id}", get(live::live_run_detail))
+        .route("/api/live/runs/{run_id}/review", post(live::review_run))
+        .route("/api/live/runs/{run_id}/submit", post(live::submit_run))
         // Local audit metadata follows the loopback/API-key policy because paths may be private.
         .route("/api/admissions", get(get_admissions))
         // Pipeline API routes (protected)
@@ -609,11 +623,14 @@ async fn create_session(
 /// Start the web server.
 ///
 /// `config` is consumed to extract `api_keys` and `webhook_secret` for `AppState`.
+/// `allow_submit` is the explicit local capability grant for dashboard-driven
+/// draft-PR submission; without it the submit endpoint fails closed.
 pub async fn run_server(
     memory: Memory,
     config: &ContribAIConfig,
     host: &str,
     port: u16,
+    allow_submit: bool,
 ) -> crate::core::error::Result<()> {
     let public_bind = is_public_bind(host);
     if public_bind && config.web.api_keys.is_empty() {
@@ -623,11 +640,35 @@ pub async fn run_server(
         ));
     }
 
+    let submit_github = if allow_submit {
+        if config.github.token.is_empty() {
+            return Err(crate::core::error::ContribError::Config(
+                "--allow-submit requires a configured GitHub token".into(),
+            ));
+        }
+        let client = crate::github::client::GitHubClient::new(
+            &config.github.token,
+            config.github.rate_limit_buffer,
+        )
+        .map_err(|e| {
+            crate::core::error::ContribError::Config(format!("submit client init: {e}"))
+        })?;
+        let client = match &config.github.api_base {
+            Some(base) if !base.trim().is_empty() => client.with_base_url(base),
+            _ => client,
+        };
+        Some(Arc::new(client))
+    } else {
+        None
+    };
+
     let state = AppState {
         memory: Arc::new(memory),
         version: crate::VERSION,
         api_keys: config.web.api_keys.clone(),
         webhook_secret: config.web.webhook_secret.clone(),
+        runs_root: config.run.resolved_runs_root(&config.storage),
+        submit_github,
     };
 
     let router = build_router(state);
@@ -747,6 +788,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   <h1>ContribAI</h1>
   <span><span id="status-dot"></span>Live</span>
   <span id="version-badge">see /api/health</span>
+  <a href="/live" style="margin-left:auto;color:#56d364;text-decoration:none;font-size:0.85rem;border:1px solid #238636;padding:0.3rem 0.8rem;border-radius:20px;">Live Hunt Monitor →</a>
 </header>
 
 <div class="container">
@@ -998,6 +1040,8 @@ mod tests {
             version: crate::VERSION,
             api_keys: vec!["secret".to_string()],
             webhook_secret: None,
+            runs_root: std::env::temp_dir().join("contribai-web-tests"),
+            submit_github: None,
         };
         let result = get_admissions(
             HeaderMap::new(),
@@ -1020,6 +1064,8 @@ mod tests {
             version: crate::VERSION,
             api_keys: Vec::new(),
             webhook_secret: None,
+            runs_root: std::env::temp_dir().join("contribai-web-tests"),
+            submit_github: None,
         };
         let result = get_admissions(
             HeaderMap::new(),

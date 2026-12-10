@@ -56,6 +56,7 @@ own output.
 | MCP confused-deputy writes | read-only advertisement by default; explicit write mode; PR and CLA tools non-delegable | write-enabled MCP tools can mutate the operator's fork or existing PR state |
 | Legal impersonation | no automated CLA signing; human review identity | DCO/commit metadata still depends on operator configuration |
 | Unauthenticated dashboard exposure | localhost default; refuse non-loopback bind without API keys; optional TLS | reverse proxy and key management remain operator responsibilities |
+| Dashboard-driven submission | disabled by default; explicit `--allow-submit` startup capability; page approval binds the exact candidate fingerprint and refuses truncated diffs; the executor and v3 write path revalidate evidence, permit expiry, and live consent | an operator who arms the capability and approves a candidate authorizes that draft PR; loopback access without API keys trusts local processes |
 | Supply-chain compromise | lockfile, pinned actions, dependency audit/review, checksums, release attestations | compromised compiler, runner, or maintainer account remains possible |
 
 ## Protected paths
